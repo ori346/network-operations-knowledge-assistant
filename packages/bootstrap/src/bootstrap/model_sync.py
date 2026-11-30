@@ -1,0 +1,152 @@
+"""Stage the served model into S4 and the platform MLflow registry.
+
+Runs as a post-install/post-upgrade hook on the GPU path. Deliberately
+decoupled from the model-cache PVC: that volume is RWO with zone-level
+node affinity (EBS CSI WaitForFirstConsumer), so a separate pod mounting
+it can be scheduled onto a node the volume is not attached to and block
+forever on Multi-Attach. Instead the snapshot is fetched from
+HuggingFace into scratch space (the predictor does the same into the
+PVC, in parallel) and uploaded to S4.
+
+The S4 copy is the durable fallback and the source recorded in the
+platform MLflow model registry. The PVC remains the serving source on
+every subsequent deploy (vLLM's HF cache reuse); restoring from S4 is
+manual (see README).
+"""
+
+import logging
+import os
+from pathlib import Path
+
+from bootstrap.mlflow_registry import register_model_version
+from bootstrap.s4 import S4Settings, ensure_bucket, s4_client
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MODEL_ID = "openai/gpt-oss-20b"
+DEFAULT_SCRATCH_DIR = "/scratch"
+# gpt-oss repos ship TWO full-weight duplicates on top of the ~13.8GB of
+# MXFP4 safetensors that vLLM actually reads: original/ (full-precision
+# BF16, ~13GB) and metal/model.bin (Apple Metal, ~13GB). The full ~27.5GB
+# repo overflows both the sync pod's 20Gi ephemeral-storage limit and the
+# S4 volume — so both duplicates are excluded.
+IGNORE_PATTERNS = ("original/*", "metal/*")
+# Zero-byte completion marker written after the last snapshot file; its
+# presence is the only "already staged" signal, so a job that died
+# mid-upload re-uploads instead of leaving a partial copy behind.
+COMPLETE_MARKER = "_complete"
+
+
+class ModelSyncError(Exception):
+    """Model sync failed (download or cache-layout error)."""
+
+
+def sync_model(
+    settings: S4Settings | None = None,
+    client=None,
+    model_id: str | None = None,
+    scratch_dir: str | Path | None = None,
+    downloader=None,
+) -> dict[str, str]:
+    """Mirror the model snapshot into S4 once and register it in MLflow.
+
+    Skips the HuggingFace download entirely when S4 already holds a
+    complete copy (completion marker present). Returns
+    ``{s3_url: snapshot_dir}``.
+    """
+    settings = settings or S4Settings.from_env()
+    client = client or s4_client(settings)
+    model_id = model_id or os.environ.get("MODEL_ID", DEFAULT_MODEL_ID)
+    scratch_dir = Path(scratch_dir or os.environ.get("MODEL_SCRATCH_DIR", DEFAULT_SCRATCH_DIR))
+    if downloader is None:
+        downloader = download_snapshot
+
+    prefix = model_s3_prefix(model_id)
+    ensure_bucket(client, settings.bucket)
+    s3_url = f"s3://{settings.bucket}/{prefix}"
+
+    if _s4_has_model(client, settings.bucket, prefix):
+        logger.info("model already staged in S4; nothing to do")
+        return {s3_url: "(already staged)"}
+
+    snapshot_dir = downloader(model_id, scratch_dir)
+    if not snapshot_dir.is_dir():
+        raise ModelSyncError(f"downloader returned no snapshot directory: {snapshot_dir}")
+    uploaded = upload_snapshot(client, settings.bucket, prefix, snapshot_dir)
+    logger.info("model sync complete: %d files at %s", len(uploaded), s3_url)
+    _register_mlflow(model_id, s3_url)
+    return {s3_url: str(snapshot_dir)}
+
+
+def model_s3_prefix(model_id: str) -> str:
+    """S3 key prefix for a model id ("org/name" -> "models/org/name")."""
+    return f"models/{model_id}"
+
+
+def download_snapshot(model_id: str, scratch_dir: Path) -> Path:
+    """Fetch the model from HuggingFace into scratch_dir (HF cache layout).
+
+    Returns the snapshot directory (symlinks into ``blobs/``, revision
+    pinned by ``refs/main`` — huggingface_hub resolves it). Uses the
+    ambient HF_TOKEN when set; anonymous access works for ungated models
+    such as gpt-oss-20b. The original/ and metal/ weight duplicates are
+    excluded (see IGNORE_PATTERNS) — vLLM serves the MXFP4 safetensors
+    only.
+    """
+    from huggingface_hub import snapshot_download
+
+    logger.info("downloading %s from HuggingFace into %s", model_id, scratch_dir)
+    try:
+        return Path(
+            snapshot_download(
+                repo_id=model_id, cache_dir=str(scratch_dir), ignore_patterns=IGNORE_PATTERNS
+            )
+        )
+    except Exception as error:  # noqa: BLE001 - surfaced as a sync failure
+        raise ModelSyncError(f"HuggingFace download of {model_id} failed: {error}") from error
+
+
+def upload_snapshot(client, bucket: str, prefix: str, snapshot_dir: Path) -> list[str]:
+    """Upload every snapshot file to ``s3://bucket/prefix/`` unless staged.
+
+    Staged means the completion marker is present; a partial upload has
+    no marker and is re-uploaded (object writes are idempotent
+    overwrites). Returns the S3 keys written, marker included (empty
+    when S4 already holds a complete copy).
+    """
+    marker_key = f"{prefix}/{COMPLETE_MARKER}"
+    existing = {
+        entry["Key"]
+        for entry in client.list_objects_v2(Bucket=bucket, Prefix=prefix).get("Contents", [])
+    }
+    if marker_key in existing:
+        logger.info("skip (already in S4): %s", prefix)
+        return []
+
+    keys: list[str] = []
+    for path in sorted(snapshot_dir.rglob("*")):
+        # Snapshot entries are symlinks into blobs/; is_file() follows them.
+        if not path.is_file():
+            continue
+        key = f"{prefix}/{path.relative_to(snapshot_dir).as_posix()}"
+        logger.info("uploading %s (%d bytes)", key, path.stat().st_size)
+        client.upload_file(str(path), bucket, key)
+        keys.append(key)
+    client.put_object(Bucket=bucket, Key=marker_key, Body=b"")
+    keys.append(marker_key)
+    return keys
+
+
+def _s4_has_model(client, bucket: str, prefix: str) -> bool:
+    listed = client.list_objects_v2(Bucket=bucket, Prefix=prefix).get("Contents", [])
+    return f"{prefix}/{COMPLETE_MARKER}" in {entry["Key"] for entry in listed}
+
+
+def _register_mlflow(model_id: str, source: str) -> None:
+    """Register the S4 copy in the platform MLflow (no-op when unset)."""
+    if not (os.environ.get("MLFLOW_TRACKING_URI") and os.environ.get("MLFLOW_WORKSPACE")):
+        logger.info("MLflow registration skipped (MLFLOW_TRACKING_URI/MLFLOW_WORKSPACE unset)")
+        return
+    name = os.environ.get("MLFLOW_MODEL_NAME", model_id.split("/")[-1])
+    version = register_model_version(name=name, source=source)
+    logger.info("registered MLflow model %s version %s -> %s", name, version, source)
