@@ -1,0 +1,19 @@
+# lm-eval custom task: telecom standards MCQ (GSMA/ot-lite, teleqna config).
+# ~50 of 1000 test questions; paired with oranbench_qa this forms the
+# ~100-question MCQ subset from the approved architecture.
+task: telecom_qa
+dataset_path: GSMA/ot-lite
+dataset_name: teleqna
+test_split: test
+output_type: multiple_choice
+doc_to_text: "Question: {{question}}\nAnswer:"
+doc_to_choice: "{{choices}}"
+doc_to_target: "{{answer}}"
+doc_to_decontamination_query: question
+metric_list:
+  - metric: acc
+    aggregation: mean
+    higher_is_better: true
+limit: 50
+metadata:
+  version: 1.0

@@ -1,0 +1,19 @@
+# lm-eval custom task: O-RAN architecture MCQ (GSMA/ot-lite, oranbench config).
+# ~50 of 200 test questions; paired with telecom_qa this forms the
+# ~100-question MCQ subset from the approved architecture.
+task: oranbench_qa
+dataset_path: GSMA/ot-lite
+dataset_name: oranbench
+test_split: test
+output_type: multiple_choice
+doc_to_text: "Question: {{question}}\nAnswer:"
+doc_to_choice: "{{choices}}"
+doc_to_target: "{{answer}}"
+doc_to_decontamination_query: question
+metric_list:
+  - metric: acc
+    aggregation: mean
+    higher_is_better: true
+limit: 50
+metadata:
+  version: 1.0

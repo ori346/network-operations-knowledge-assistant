@@ -1,0 +1,73 @@
+"""RAGAS runner: build eval pairs from the BFF and score RAG quality.
+
+Requires the heavy runner dependencies: uv sync --group runners
+
+Usage:
+    evals-ragas --bff-url http://bff:8000 --output eval-results/ragas.json
+"""
+
+import argparse
+import json
+import sys
+
+from evals.fixtures import load_questions
+from evals.pairs import BffClient, build_eval_pairs
+
+DEFAULT_TOP_K = 5
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bff-url", required=True, help="Base URL of the chat BFF")
+    parser.add_argument(
+        "--questions", default=None, help="Path to noc_questions.jsonl (default: shipped fixtures)"
+    )
+    parser.add_argument("--output", default="eval-results/ragas.json")
+    parser.add_argument(
+        "--model-api-url",
+        default=None,
+        help="OpenAI-compatible LLM endpoint for the RAGAS judge (default: EVAL_MODEL_API_URL)",
+    )
+    parser.add_argument(
+        "--model-name", default=None, help="Judge model name (default: EVAL_MODEL_NAME)"
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        from langchain_openai import ChatOpenAI
+        from ragas import evaluate
+        from ragas.llms import LangchainLLMWrapper
+    except ImportError as error:
+        print(
+            f"ragas dependencies missing ({error}). Install with: uv sync --group runners",
+            file=sys.stderr,
+        )
+        return 2
+
+    import os
+
+    questions = load_questions(args.questions)
+    bff = BffClient(args.bff_url)
+    records = build_eval_pairs(questions, bff)
+
+    judge = LangchainLLMWrapper(
+        ChatOpenAI(
+            base_url=args.model_api_url or os.environ["EVAL_MODEL_API_URL"],
+            model=args.model_name or os.environ["EVAL_MODEL_NAME"],
+            api_key=os.environ.get("EVAL_MODEL_API_KEY", "EMPTY"),
+        )
+    )
+
+    from datasets import Dataset
+
+    result = evaluate(Dataset.from_list(records), llm=judge)
+    scores = {name: float(value) for name, value in result.items()}
+
+    with open(args.output, "w", encoding="utf-8") as handle:
+        json.dump(scores, handle, indent=2)
+    print(json.dumps(scores, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
