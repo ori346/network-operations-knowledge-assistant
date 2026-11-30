@@ -1,0 +1,215 @@
+import { useCallback, useEffect, useRef, useState } from "react"
+import {
+  deleteSession,
+  fetchSession,
+  streamChat,
+  type ChatEvent,
+  type Citation,
+  type Deps,
+} from "../services/api"
+
+export interface ChatMessage {
+  role: "user" | "assistant"
+  content: string
+  citations: Citation[]
+}
+
+const CHAT_ERROR_MESSAGE = "Failed to reach the assistant backend. Please retry."
+
+interface StreamCollector {
+  assistantText: string
+  citations: Citation[]
+}
+
+/**
+ * Chat state machine: streaming SSE handling, session tracking, history load.
+ *
+ * During streaming, message updates are buffered in a ref and flushed to
+ * React state at most once per animation frame, so per-token events do not
+ * trigger per-token re-renders.
+ */
+export function useChat() {
+  const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [streaming, setStreaming] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [lastDeps, setLastDeps] = useState<Deps | null>(null)
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
+  const sessionIdRef = useRef<string | null>(null)
+  const messagesRef = useRef<ChatMessage[]>([])
+  const flushHandleRef = useRef<number | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
+  const streamingRef = useRef(false)
+
+  const flushMessages = useCallback(() => {
+    flushHandleRef.current = null
+    setMessages([...messagesRef.current])
+  }, [])
+
+  const scheduleFlush = useCallback(() => {
+    if (flushHandleRef.current === null) {
+      flushHandleRef.current = requestAnimationFrame(flushMessages)
+    }
+  }, [flushMessages])
+
+  useEffect(
+    () => () => {
+      if (flushHandleRef.current !== null) cancelAnimationFrame(flushHandleRef.current)
+    },
+    [],
+  )
+
+  const replaceMessages = useCallback(
+    (next: ChatMessage[]) => {
+      messagesRef.current = next
+      flushMessages()
+    },
+    [flushMessages],
+  )
+
+  const patchLastMessage = useCallback(
+    (patch: Partial<ChatMessage>) => {
+      const history = messagesRef.current
+      const index = history.length - 1
+      history[index] = { ...history[index], ...patch }
+      scheduleFlush()
+    },
+    [scheduleFlush],
+  )
+
+  const send = useCallback(
+    async (text: string) => {
+      const message = text.trim()
+      // Guard on the ref, not the state: a second send while streaming
+      // (e.g. a suggested prompt clicked mid-answer) would interleave two
+      // streams into one message list.
+      if (!message || streamingRef.current) return
+      streamingRef.current = true
+      setError(null)
+      setStreaming(true)
+      replaceMessages([
+        ...messagesRef.current,
+        { role: "user", content: message, citations: [] },
+        { role: "assistant", content: "", citations: [] },
+      ])
+      const collected: StreamCollector = { assistantText: "", citations: [] }
+      const controller = new AbortController()
+      abortRef.current = controller
+      try {
+        await streamChat(
+          message,
+          sessionIdRef.current,
+          (event) =>
+            applyStreamEvent(event, collected, {
+              onSession: (sessionId) => {
+                sessionIdRef.current = sessionId
+                setActiveSessionId(sessionId)
+              },
+              onDelta: () =>
+                patchLastMessage({
+                  content: collected.assistantText,
+                  citations: [...collected.citations],
+                }),
+              onDeps: setLastDeps,
+            }),
+          controller.signal,
+        )
+      } catch (error) {
+        // A user-initiated stop is not an error; keep the partial answer.
+        if (!isAbortError(error)) {
+          setError(CHAT_ERROR_MESSAGE)
+          dropEmptyAssistantPlaceholder(messagesRef)
+        }
+      } finally {
+        streamingRef.current = false
+        abortRef.current = null
+        setStreaming(false)
+        flushMessages()
+      }
+    },
+    [flushMessages, patchLastMessage, replaceMessages],
+  )
+
+  /** Abort the in-flight stream; the partial answer (if any) is kept. */
+  const stop = useCallback(() => {
+    abortRef.current?.abort()
+  }, [])
+
+  const startNewChat = useCallback(() => {
+    sessionIdRef.current = null
+    setActiveSessionId(null)
+    setError(null)
+    setLastDeps(null)
+    replaceMessages([])
+  }, [replaceMessages])
+
+  const loadSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        const session = await fetchSession(sessionId)
+        sessionIdRef.current = sessionId
+        setActiveSessionId(sessionId)
+        setError(null)
+        setLastDeps(null)
+        replaceMessages(session.messages.map((message) => ({ ...message, citations: [] })))
+      } catch {
+        setError(CHAT_ERROR_MESSAGE)
+      }
+    },
+    [replaceMessages],
+  )
+
+  const removeSession = useCallback(
+    async (sessionId: string) => {
+      await deleteSession(sessionId)
+      if (sessionIdRef.current === sessionId) startNewChat()
+    },
+    [startNewChat],
+  )
+
+  return {
+    messages,
+    streaming,
+    error,
+    lastDeps,
+    activeSessionId,
+    send,
+    stop,
+    startNewChat,
+    loadSession,
+    removeSession,
+  }
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError"
+}
+
+function applyStreamEvent(
+  event: ChatEvent,
+  collected: StreamCollector,
+  callbacks: {
+    onSession: (sessionId: string) => void
+    onDelta: () => void
+    onDeps: (deps: Deps) => void
+  },
+): void {
+  if (event.type === "session") {
+    callbacks.onSession(event.session_id)
+  } else if (event.type === "delta") {
+    collected.assistantText += event.text
+    callbacks.onDelta()
+  } else if (event.type === "citations") {
+    collected.citations = [...collected.citations, ...event.citations]
+    callbacks.onDelta()
+  } else if (event.type === "done") {
+    callbacks.onDeps(event.deps)
+  }
+}
+
+function dropEmptyAssistantPlaceholder(messagesRef: { current: ChatMessage[] }): void {
+  const history = messagesRef.current
+  const last = history[history.length - 1]
+  if (last && last.role === "assistant" && last.content === "") {
+    messagesRef.current = history.slice(0, -1)
+  }
+}

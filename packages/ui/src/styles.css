@@ -1,0 +1,336 @@
+/* NOKA identity layer on top of PatternFly + @patternfly/chatbot.
+   Component styling comes from the PatternFly CSS imports in main.tsx;
+   this file carries the signal accent, typography, and the app-specific
+   layouts. Theme: the pf-v6-theme-dark class on <html> (applied by
+   src/theme.ts and the pre-paint script in index.html) flips every
+   PatternFly token — dark is the NOC default. */
+
+/* ---------------------------------------------------------- tokens */
+
+:root {
+  /* Signal accent: telemetry-teal, used only for live activity, links,
+     focus, and the brand trace. */
+  --noka-signal: #005f73;
+  --noka-signal-soft: rgb(0 95 115 / 10%);
+  /* Raised surface for quiet inset blocks (citations). */
+  --noka-surface-raised: #f7f7f9;
+  /* Diagram (theme-aware; consumed as CSS fills/strokes by WorkflowDiagram). */
+  --noka-diagram-node-fill: #ffffff;
+  --noka-diagram-edge: #6a6e73;
+  --noka-diagram-label: #151515;
+  --noka-diagram-sublabel: #6a6e73;
+  --noka-status-up: #3e8635;
+  --noka-status-down: #ee0000;
+  --noka-status-unknown: #8a8d90;
+}
+
+:root.pf-v6-theme-dark {
+  --noka-signal: #56c1d6;
+  --noka-signal-soft: rgb(86 193 214 / 12%);
+  --noka-surface-raised: rgb(255 255 255 / 4%);
+  --noka-diagram-node-fill: #1b1d21;
+  --noka-diagram-edge: #8a8d90;
+  --noka-diagram-label: #f0f0f0;
+  --noka-diagram-sublabel: #b8bbbe;
+  --noka-status-up: #69b360;
+  --noka-status-down: #ff8484;
+  --noka-status-unknown: #8a8d90;
+}
+
+/* ------------------------------------------------------ typography */
+
+/* Red Hat Display carries headings and the brand; Red Hat Text (the
+   PatternFly default body face, loaded in index.html) carries prose. */
+.pf-v6-c-title,
+.app-title,
+.welcome-hero .pf-v6-c-content--h1 {
+  font-family: "Red Hat Display", "Red Hat Text", system-ui, sans-serif;
+}
+
+/* Red Hat Mono is reserved for machine output: citation filenames,
+   latency values, and diagram component sublabels. */
+.citation-filename,
+.mono-value,
+.workflow-node-sublabel {
+  font-family: "Red Hat Mono", ui-monospace, monospace;
+}
+
+/* --------------------------------------------------------- masthead */
+
+.pf-v6-c-masthead__brand {
+  gap: 0.5rem;
+}
+
+.app-title {
+  font-size: 1.0625rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.app-theme-toggle {
+  margin-left: auto;
+}
+
+.signal-mark {
+  fill: var(--noka-signal);
+}
+
+.signal-mark-bar-1 {
+  opacity: 0.5;
+}
+
+.signal-mark-bar-2 {
+  opacity: 0.75;
+}
+
+@media (max-width: 40rem) {
+  .app-title {
+    /* Keep the masthead uncluttered on phones; the mark stays. */
+    display: none;
+  }
+}
+
+/* ------------------------------------------------------------ chat */
+
+/* The chat fills the page section exactly: the message log scrolls inside
+   the chatbot and the composer stays pinned to the viewport bottom. */
+.chat-view {
+  height: 100%;
+}
+
+/* A filled page section is a flex item and defaults to min-height: auto
+   (content height), which pushes the composer below the fold and makes
+   the whole page scroll. Allow it to shrink to the available viewport
+   height. */
+.pf-v6-c-page__main-section.pf-m-fill {
+  min-height: 0;
+}
+
+/* isWidthLimited wraps section children in a main-body div; keep the
+   percentage height chain intact down to the chatbot. */
+.pf-v6-c-page__main-body {
+  height: 100%;
+}
+
+.chat-backend-status {
+  align-self: center;
+}
+
+/* Welcome screen: the signal trace is the page's one signature moment.
+   It draws itself once on load; the title and prompts rise in behind it. */
+.welcome-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 1.75rem;
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: clamp(2.5rem, 12vh, 6rem) 1rem 1rem;
+}
+
+.welcome-hero .pf-chatbot__hello {
+  color: var(--pf-t--global--text--color--regular);
+}
+
+.signal-trace {
+  width: 100%;
+  max-width: 26rem;
+  height: auto;
+  overflow: visible;
+}
+
+.signal-trace-baseline {
+  fill: none;
+  stroke: var(--noka-signal);
+  stroke-width: 1;
+  opacity: 0.25;
+}
+
+.signal-trace-line {
+  fill: none;
+  stroke: var(--noka-signal);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: noka-trace-draw 1.6s cubic-bezier(0.4, 0, 0.2, 1) 0.2s forwards;
+}
+
+@keyframes noka-trace-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.welcome-hero .pf-chatbot--layout--welcome > * {
+  opacity: 0;
+  transform: translateY(6px);
+  animation: noka-rise 0.5s ease-out forwards;
+}
+
+.welcome-hero .pf-chatbot--layout--welcome > :first-child {
+  animation-delay: 0.45s;
+}
+
+.welcome-hero .pf-chatbot--layout--welcome > :last-child {
+  animation-delay: 0.65s;
+}
+
+@keyframes noka-rise {
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .signal-trace-line {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
+
+  .welcome-hero .pf-chatbot--layout--welcome > * {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Citations under an assistant message: numbered reference notes with
+   mono filenames. */
+.citations {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.citation-card {
+  background: var(--noka-surface-raised);
+}
+
+.citation-header {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.citation-index {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 1.375rem;
+  height: 1.375rem;
+  border: 1px solid var(--noka-signal);
+  border-radius: 50%;
+  color: var(--noka-signal);
+  font: 500 0.75rem/1 "Red Hat Mono", ui-monospace, monospace;
+}
+
+.citation-filename {
+  word-break: break-word;
+}
+
+/* -------------------------------------------------------- services */
+
+.services-view {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.workflow-card {
+  overflow-x: auto;
+}
+
+.workflow-diagram {
+  width: 100%;
+  min-width: 640px;
+  height: auto;
+}
+
+/* One modifier per status sets a shared color var; the three consumers
+   below (node stroke, status-dot fill, legend-dot background) read it. */
+.workflow-node--up,
+.workflow-status-dot--up,
+.workflow-legend-dot--up {
+  --noka-status-color: var(--noka-status-up);
+}
+
+.workflow-node--down,
+.workflow-status-dot--down,
+.workflow-legend-dot--down {
+  --noka-status-color: var(--noka-status-down);
+}
+
+.workflow-node--unknown,
+.workflow-status-dot--unknown,
+.workflow-legend-dot--unknown {
+  --noka-status-color: var(--noka-status-unknown);
+}
+
+.workflow-node {
+  fill: var(--noka-diagram-node-fill);
+  stroke: var(--noka-status-color);
+  stroke-width: 2;
+}
+
+.workflow-status-dot {
+  fill: var(--noka-status-color);
+}
+
+.workflow-arrow {
+  fill: var(--noka-diagram-edge);
+}
+
+.workflow-edge {
+  stroke: var(--noka-diagram-edge);
+}
+
+.workflow-node-label {
+  font-size: 13px;
+  font-weight: 600;
+  fill: var(--noka-diagram-label);
+}
+
+.workflow-node-sublabel {
+  font-size: 11px;
+  fill: var(--noka-diagram-sublabel);
+}
+
+.workflow-edge-label {
+  font-size: 11px;
+  fill: var(--noka-diagram-sublabel);
+}
+
+/* Status-color key for the diagram: quiet, one line, theme-aware. */
+.workflow-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
+  margin: 0.75rem 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: 0.8125rem;
+}
+
+.workflow-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.workflow-legend-dot {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--noka-status-color);
+}
+
+.service-card-detail {
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: 0.85rem;
+  word-break: break-word;
+}
