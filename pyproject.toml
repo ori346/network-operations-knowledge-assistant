@@ -1,0 +1,8 @@
+# Root project: shared tooling configuration only.
+# Each Python service under packages/ is its own uv project.
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

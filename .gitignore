@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+# uv.lock files ARE committed — do not ignore them
+
+# Node
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Local artifacts
+models/
+artifacts/
+data/
+*.gguf
+
+# Eval results (nightly CI uploads these as artifacts)
+eval-results/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Harness
+.claude
+.codex
+.cursor
+graphify-out
+.qs-factory
+
+# Agent fleet runtime artifacts
+agent-fleet/work/
+agent-fleet/logs/

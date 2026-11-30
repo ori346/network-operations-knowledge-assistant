@@ -1,0 +1,13 @@
+{
+  "name": "network-operations-knowledge-assistant",
+  "private": true,
+  "packageManager": "pnpm@10.30.1",
+  "scripts": {
+    "dev": "pnpm --filter noka-ui dev",
+    "build": "pnpm --filter noka-ui build",
+    "lint": "pnpm --filter noka-ui lint",
+    "typecheck": "pnpm --filter noka-ui typecheck",
+    "format": "pnpm --filter noka-ui format",
+    "test": "pnpm --filter noka-ui test"
+  }
+}

@@ -1,0 +1,211 @@
+# Network Operations Knowledge Assistant
+PYTHON_VERSION ?= 3.12
+CONTAINER_TOOL ?= podman
+IMAGE_REGISTRY ?= quay.io/rh-ai-quickstart
+IMAGE_TAG ?= 0.1.0
+
+# CI contract (used by .github/workflows/*): REGISTRY + VERSION drive
+# build-all-images / push-all-images / helm-install-test. Kind E2E sets
+# REGISTRY=localhost:5001 (shared kind-with-registry.sh local registry);
+# build-and-push sets VERSION from `make version`.
+REGISTRY ?= $(IMAGE_REGISTRY)
+VERSION ?= ci
+
+# Deploy settings (override in gitignored .env for personal deployments)
+NAMESPACE ?= noka-ofridman
+HELM_RELEASE ?= noka
+SERVING_DEVICE ?= cpu # cpu | gpu (gpu adds -f chart/values-gpu.yaml)
+# Extra helm args appended to deploy (e.g. HELM_SET=--set foo=bar) and
+# the --create-namespace flag (nightly CI clears it: the pre-provisioned
+# ServiceAccount has no rights to query/create Namespace objects).
+HELM_SET ?=
+CREATE_NAMESPACE ?= --create-namespace
+
+
+PY_PACKAGES := packages/api packages/bootstrap packages/evals
+UI_PACKAGE := noka-ui
+
+.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server clean helm-dep helm-lint helm-template deploy undeploy verify-deploy dev-compose version build-all-images push-all-images helm-install-test test-short-e2e evals-run
+
+## setup: install all dependencies (uv for Python, pnpm for the UI)
+setup:
+	@for pkg in $(PY_PACKAGES); do \
+		echo ">> uv sync $$pkg"; \
+		(cd $$pkg && uv sync) || exit 1; \
+	done
+	pnpm install
+
+## lint: ruff (Python) + eslint (UI)
+lint:
+	@for pkg in $(PY_PACKAGES); do \
+		echo ">> ruff check $$pkg"; \
+		(cd $$pkg && uv run ruff check src tests) || exit 1; \
+		echo ">> ruff format --check $$pkg"; \
+		(cd $$pkg && uv run ruff format --check src tests) || exit 1; \
+	done
+	pnpm lint
+
+## typecheck: TypeScript compile check
+typecheck:
+	pnpm typecheck
+
+## fmt: ruff format (Python) + prettier (UI)
+fmt:
+	@for pkg in $(PY_PACKAGES); do \
+		echo ">> ruff format $$pkg"; \
+		(cd $$pkg && uv run ruff format src tests) || exit 1; \
+	done
+	pnpm format
+
+## test: pytest (Python) + vitest (UI)
+test:
+	@for pkg in $(PY_PACKAGES); do \
+		echo ">> pytest $$pkg"; \
+		(cd $$pkg && uv run pytest) || exit 1; \
+	done
+	pnpm test
+
+## dev-api: run the BFF locally (http://localhost:8000)
+dev-api:
+	cd packages/api && uv run uvicorn noka_bff:app --reload --host 0.0.0.0 --port 8000
+
+## dev-ui: run the chat UI dev server (http://localhost:5173)
+dev-ui:
+	pnpm dev
+
+## dev: run BFF + UI together
+dev:
+	@trap 'kill 0' INT TERM; \
+	$(MAKE) dev-api & \
+	$(MAKE) dev-ui & \
+	wait
+
+## containers-build: build all application images
+containers-build: containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server
+
+## version: print the release version (chart appVersion; CI image-tag source)
+version:
+	@awk -F'"' '/^appVersion:/ {print $$2}' chart/Chart.yaml
+
+## build-all-images: CI contract — build all images at REGISTRY:VERSION
+build-all-images:
+	$(MAKE) containers-build IMAGE_REGISTRY=$(REGISTRY) IMAGE_TAG=$(VERSION)
+
+## push-all-images: CI contract — push all images at REGISTRY:VERSION
+## (PUSH_EXTRA_ARGS is set by CI for the TLS-less local Kind registry)
+push-all-images:
+	@for img in noka-bff noka-ui noka-bootstrap noka-llama-server; do \
+		echo ">> push $(REGISTRY)/$$img:$(VERSION)"; \
+		$(CONTAINER_TOOL) push $(PUSH_EXTRA_ARGS) $(REGISTRY)/$$img:$(VERSION) || exit 1; \
+	done
+
+containers-build-api:
+	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-bff:$(IMAGE_TAG) -f packages/api/Containerfile packages/api
+
+# UI and bootstrap build from the repo root: the UI needs the pnpm workspace,
+# the bootstrap image bakes in the corpus/ runbooks.
+containers-build-ui:
+	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-ui:$(IMAGE_TAG) -f packages/ui/Containerfile .
+
+containers-build-bootstrap:
+	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-bootstrap:$(IMAGE_TAG) -f packages/bootstrap/Containerfile .
+
+containers-build-llama-server:
+	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-llama-server:$(IMAGE_TAG) -f serving/llama-server/Containerfile serving/llama-server
+
+# ─── Helm / cluster deploy ─────────────────────────────────────────────
+# Helm is the sole cluster install entry point; oc is used read-only by
+# verify-deploy to discover route hosts.
+
+GPU_VALUES := $(if $(filter gpu,$(SERVING_DEVICE)),-f chart/values-gpu.yaml,)
+
+## helm-dep: refresh chart subchart dependencies (ai-architecture-charts)
+helm-dep:
+	helm dependency update chart/
+
+## helm-lint: lint the chart for both device paths
+helm-lint: helm-dep
+	helm lint chart/
+	helm lint chart/ -f chart/values-gpu.yaml
+
+## helm-template: render manifests for both device paths
+helm-template: helm-dep
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml > /dev/null
+	@echo "chart renders cleanly (cpu + gpu)"
+
+## deploy: install/upgrade the release (helm-only cluster entry point)
+deploy: helm-dep
+	helm upgrade --install $(HELM_RELEASE) chart/ \
+		--namespace $(NAMESPACE) $(CREATE_NAMESPACE) \
+		--timeout 30m \
+		--set global.imageRegistry=$(IMAGE_REGISTRY) \
+		$(GPU_VALUES) \
+		$(if $(HF_TOKEN),--set serving.hfToken=$${HF_TOKEN},) \
+		$(HELM_SET)
+	@$(MAKE) --no-print-directory deploy-notes
+
+deploy-notes:
+	@echo "Deployed to namespace '$(NAMESPACE)' (device: $(SERVING_DEVICE))."
+	@echo "Post-install jobs (bootstrap/seed) may take a few minutes:"
+	@echo "  oc get jobs,pods -n $(NAMESPACE)"
+	@echo "Then run: make verify-deploy"
+
+## undeploy: remove the release
+undeploy:
+	helm uninstall $(HELM_RELEASE) --namespace $(NAMESPACE)
+
+## verify-deploy: post-install smoke test (routes + health + chat + helm test)
+verify-deploy:
+	@set -e; \
+	helm status $(HELM_RELEASE) -n $(NAMESPACE) >/dev/null; \
+	UI_HOST=$$(oc get route ui -n $(NAMESPACE) -o jsonpath='{.spec.host}'); \
+	echo "== UI =="; \
+	curl -sf "https://$$UI_HOST/" >/dev/null && echo "UI: OK ($$UI_HOST)"; \
+	echo "== BFF (via UI proxy) =="; \
+	curl -sf "https://$$UI_HOST/health"; echo; \
+	curl -sf "https://$$UI_HOST/ready"; echo; \
+	echo "== OGX =="; \
+	OGX_HOST=$$(oc get route ogx-ai -n $(NAMESPACE) -o jsonpath='{.spec.host}'); \
+	curl -sf "https://$$OGX_HOST/v1/health"; echo; \
+	echo "== chat smoke test =="; \
+	curl -sf --max-time 120 -N -X POST "https://$$UI_HOST/api/chat" \
+		-H 'Content-Type: application/json' \
+		-d '{"message":"What is the first step when the RAN alarm R-2003 fires?"}' \
+		| head -c 400; echo; \
+	echo "== helm test =="; \
+	helm test $(HELM_RELEASE) -n $(NAMESPACE)
+
+## helm-install-test: install the release for Kind PR E2E (chart/values-ci.yaml:
+## no Routes, no MLflow, small CI model; images from REGISTRY:VERSION)
+helm-install-test: helm-dep
+	helm upgrade --install $(HELM_RELEASE) chart/ \
+		--namespace $(NAMESPACE) $(CREATE_NAMESPACE) \
+		--timeout 20m \
+		--set global.imageRegistry=$(REGISTRY) \
+		--set global.imageTag=$(VERSION) \
+		--set bff.imageTag=$(VERSION) \
+		--set bootstrap.imageTag=$(VERSION) \
+		-f chart/values-ci.yaml
+
+## test-short-e2e: PR E2E smoke on Kind — workloads ready, post-install
+## jobs complete, helm test (OGX health + model registration)
+test-short-e2e:
+	kubectl wait --for=condition=Available deployment --all -n $(NAMESPACE) --timeout=600s
+	kubectl wait --for=condition=complete job --all -n $(NAMESPACE) --timeout=900s
+	helm test $(HELM_RELEASE) -n $(NAMESPACE)
+
+## evals-run: nightly LLM evals (lm-eval + RAGAS + promotion gate) against
+## the deployed stack. Requires an oc login to the target cluster.
+evals-run:
+	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) bash scripts/ci/run-nightly-evals.sh
+
+## dev-compose: full local stack via podman-compose (CPU path)
+dev-compose:
+	$(CONTAINER_TOOL)-compose up --build
+
+## clean: remove build and cache artifacts
+clean:
+	rm -rf packages/ui/dist packages/ui/node_modules
+	find packages -name __pycache__ -type d -prune -exec rm -rf {} +
+	rm -rf packages/*/.pytest_cache packages/*/.ruff_cache
