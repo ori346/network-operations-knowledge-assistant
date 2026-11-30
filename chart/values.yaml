@@ -1,0 +1,287 @@
+---
+# ═══════════════════════════════════════════════════════════════
+# Network Operations Knowledge Assistant — chart values
+#
+# Device-keyed serving: the chart default is the CPU demo path
+# (serving.device: cpu, fully wired below). Deploy the GPU path with
+#   helm upgrade --install ... -f chart/values-gpu.yaml
+# (or make deploy SERVING_DEVICE=gpu). Both the base and the GPU
+# overlay render cleanly under `helm template`.
+# ═══════════════════════════════════════════════════════════════
+
+global:
+  # -- Registry for the application images (org default; override at
+  # deploy time for personal registries, e.g. --set global.imageRegistry=...)
+  imageRegistry: quay.io/rh-ai-quickstart
+  # -- Tag for the application images
+  imageTag: "0.2.3" # + UI: workflow diagram legend, edge-label placement fixes
+
+# ─── Serving (device-keyed) ────────────────────────────────────
+serving:
+  # -- "cpu" (llama.cpp llama-server) or "gpu" (vLLM + KServe via the
+  # llm-service subchart). Device-keyed values files switch everything.
+  device: cpu
+  # -- Model id registered in OGX and served by the backend. On the GPU
+  # path this is also the KServe InferenceService model id.
+  modelId: openai/gpt-oss-20b
+  # -- HuggingFace token for model/dataset pulls. NEVER commit a real
+  # value — supply at deploy time: --set serving.hfToken=$HF_TOKEN.
+  # Empty on the default path (gpt-oss-20b and the embedding model are
+  # ungated). Only mounted into serving/ingestion pods, never the BFF or UI.
+  hfToken: ""
+
+  # CPU path (llama.cpp llama-server, gpt-oss-20b GGUF MXFP4)
+  cpu:
+    # -- Where the llama-server container expects the GGUF (shared volume).
+    modelPath: /artifacts/models/gpt-oss-20b.gguf
+    # -- GGUF download URL used when the model is not on the shared
+    # volume (llama-server entrypoint downloads with bearer auth).
+    modelUrl: ""
+    ctxSize: 8192
+    # Spec: 16Gi pod (~15GB working set at 8k context)
+    memoryRequest: 12Gi
+    memoryLimit: 16Gi
+    cpuRequest: "2"
+    cpuLimit: "8"
+    # -- Shared volume for the bootstrap fetch-artifacts job -> llama-server.
+    modelsVolumeSize: 25Gi
+
+# ─── Application components ─────────────────────────────────────
+
+bff:
+  image: noka-bff
+  imageTag: "0.2.3" # + OGX provider-qualified model id; in-stream OGX errors surface the fallback reply; /ready counts a name-configured vector store; MLflow probe uses the /mlflow/health path and 4xx reads as down
+  replicas: 1
+  # -- OGX vector store name (the seed job creates it; OGX assigns the id)
+  ogxVectorStoreName: noc-corpus
+  # -- Health URL of the model server probed by GET /api/status. CPU default
+  # points at the llama-server Service; values-gpu.yaml repoints it at the
+  # vLLM/KServe predictor.
+  modelHealthUrl: http://llama-server:8080/health
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+ui:
+  image: noka-ui
+  replicas: 1
+  # -- Expose the UI (and, via its proxy, the BFF) through an OpenShift
+  # Route. Disable on non-OpenShift clusters (e.g. Kind CI).
+  route:
+    enabled: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+bootstrap:
+  # -- Image that carries the demo corpus, S4 client, and seeder
+  image: noka-bootstrap
+  imageTag: "0.1.7" # model-sync excludes original/ AND metal/ weight duplicates (full 27.5GB repo overflowed the 20Gi ephemeral-storage limit)
+  # -- Bucket for the demo corpus and pre-built artifacts
+  bucket: noka-artifacts
+
+# ─── Corpus seeding ─────────────────────────────────────────────
+# Lightweight seed Job (chunk corpus from S4 → embed + insert via OGX)
+# replaces the ingestion-pipeline subchart, which would require a full
+# Data Science Pipeline Application. See deployment notes.
+
+# ─── MLflow (RHOAI platform service) ──────────────────────────────
+# No self-managed MLflow in this chart: tracking and model registry are
+# provided by the OpenShift AI platform MLflow (operator-managed in
+# redhat-ods-applications, kubernetes-auth). The server authorizes each
+# request via SelfSubjectAccessReview against mlflow.kubeflow.org
+# resources, so consuming jobs need matching RBAC in this namespace
+# (see templates/mlflow-rbac.yaml).
+mlflow:
+  enabled: true
+  # -- In-cluster tracking URL of the RHOAI platform MLflow
+  trackingUrl: https://mlflow.redhat-ods-applications.svc:8443
+  # -- ServiceAccount that SDG/OSFT/eval jobs use to authenticate to the
+  # platform MLflow; bound to the mlflow-operator-mlflow-edit ClusterRole.
+  serviceAccount: mlflow-client
+  # -- Registered-model name for the served LLM snapshot staged by the
+  # model-sync hook; the version's source is s3://<bucket>/models/<id>.
+  modelName: gpt-oss-20b
+
+# ─── Subchart: pgvector ─────────────────────────────────────────
+pgvector:
+  enabled: true
+  # Chart defaults (secret pgvector / rag_blueprint) match the ogx-ai
+  # run-config env fallbacks; dev credentials for a cluster-local service.
+  secret:
+    create: true
+    user: postgres
+    password: rag_password
+    dbname: rag_blueprint
+
+# ─── Subchart: ogx-ai ───────────────────────────────────────────
+ogx-ai:
+  enabled: true
+  # The chart pins the inline embedding model to
+  # nomic-ai/nomic-embed-text-v1.5 (not overridable via values); recorded
+  # as a deviation from the spec's OTel-Embedding-109M.
+  pgvector:
+    enabled: true
+  route:
+    enabled: true
+  models:
+    # Custom model key: registered in OGX as remote::vllm provider.
+    # CPU default points at the llama-server Service rendered by this
+    # chart; values-gpu.yaml repoints it at the llm-service InferenceService.
+    noka-llm:
+      id: openai/gpt-oss-20b
+      enabled: true
+      url: http://llama-server:8080/v1
+  # The image's HOME is /opt/app-root/src, but the subchart mounts the
+  # writable dirs elsewhere (cache emptyDir at /.cache, ogx-ai-data PVC
+  # at /.llama). Redirect the three path-resolving envs so the
+  # embedding-model download, the SQLite stores (vector-store registry),
+  # and the uploaded files land on the mounted volumes instead of the
+  # non-writable / pod-local HOME. env is a list — RUN_CONFIG_PATH from
+  # the subchart default is re-declared.
+  env:
+    - name: RUN_CONFIG_PATH
+      value: /app-config/config.yaml
+    - name: HF_HOME
+      value: /.cache/huggingface
+    - name: SQLITE_STORE_DIR
+      value: /.llama/distributions/starter
+    - name: FILES_STORAGE_DIR
+      value: /.llama/distributions/starter/files
+  # Mount the parent-chart ogx-run-config ConfigMap instead of the
+  # subchart's run-config: it adds the file_processors provider the
+  # subchart omits (required by OGX's vector-store attach flow). Helm
+  # replaces these lists wholesale, so the subchart defaults — the
+  # ogx-ai-data PVC and the cache emptyDir — are re-declared here.
+  volumes:
+    - name: run-config-volume
+      configMap:
+        name: ogx-run-config
+        defaultMode: 420
+    - name: dot-ogx-ai
+      persistentVolumeClaim:
+        claimName: ogx-ai-data
+    - name: cache
+      emptyDir: {}
+  volumeMounts:
+    - name: run-config-volume
+      mountPath: /app-config
+    - name: dot-ogx-ai
+      mountPath: /.llama
+    - name: cache
+      mountPath: /.cache
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: "2"
+      memory: 6Gi
+
+# ─── Subchart: aws-compatible-storage (S4) ──────────────────────
+aws-compatible-storage:
+  enabled: true
+  fullnameOverride: s4
+  # Cluster-local only: no external route, no web-UI auth.
+  route:
+    enabled: false
+  auth:
+    enabled: false
+  # Dev credentials for a cluster-local service; consumed via the
+  # s4-credentials Secret (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY).
+  s3:
+    accessKeyId: s4admin
+    secretAccessKey: s4secret
+  storage:
+    data:
+      size: 20Gi
+
+# ─── Subchart: llm-service (GPU path only) ──────────────────────
+llm-service:
+  enabled: false # enabled by values-gpu.yaml
+  device: gpu
+  rawDeploymentMode: true
+  secret:
+    enabled: false # gpt-oss-20b is ungated; no HF token needed for serving
+  # Persistent HF download cache (templates/model-cache.yaml). The
+  # subchart's vllm-home volume is an emptyDir; this PVC keeps the
+  # downloaded snapshot across predictor restarts and chart upgrades.
+  modelCache:
+    size: 30Gi
+  # Full override of the subchart's servingRuntime volume lists (Helm
+  # replaces lists wholesale, so the subchart defaults — shm,
+  # vllm-chat-templates, vllm-home — are re-declared): adds the
+  # model-cache PVC at /model-cache. The model args below append
+  # --download-dir /model-cache, and argparse last-wins overrides the
+  # ServingRuntime's --download-dir /vllm/model.
+  servingRuntime:
+    volumeMounts:
+      - name: shm
+        mountPath: /dev/shm
+      - name: vllm-chat-templates
+        mountPath: /chat-templates
+      - name: vllm-home
+        mountPath: /vllm
+      - name: model-cache
+        mountPath: /model-cache
+    volumes:
+      - name: shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 2Gi
+      - name: vllm-chat-templates
+        configMap:
+          name: vllm-chat-templates
+      - name: vllm-home
+        emptyDir: {}
+      - name: model-cache
+        persistentVolumeClaim:
+          claimName: model-cache
+  models:
+    gpt-oss-20b:
+      id: openai/gpt-oss-20b
+      enabled: true
+      # Ephemeral scratch only — the model weights download to the
+      # model-cache PVC, not the pod's writable layer.
+      storageSize: 10Gi
+      # GPU nodes on the target cluster carry NoSchedule taints keyed by
+      # instance family (g5-gpu = A10G, g6e-gpu = L40S); the subchart's
+      # default toleration only covers nvidia.com/gpu. Tolerate all three
+      # so the predictor can land on any free GPU node.
+      tolerations:
+        - key: nvidia.com/gpu
+          effect: NoSchedule
+          operator: Exists
+        - key: g5-gpu
+          effect: NoSchedule
+          operator: Exists
+        - key: g6e-gpu
+          effect: NoSchedule
+          operator: Exists
+      args:
+        - --tool-call-parser
+        - openai
+        - --enable-auto-tool-choice
+        - --max-model-len
+        - "8192"
+        - --gpu-memory-utilization
+        - "0.9"
+        # Overrides the ServingRuntime's --download-dir /vllm/model so the
+        # HF snapshot lands on the persistent model-cache PVC.
+        - --download-dir
+        - /model-cache
+      resources:
+        limits:
+          cpu: "8"
+          memory: 16Gi
+        requests:
+          cpu: "4"
+          memory: 8Gi

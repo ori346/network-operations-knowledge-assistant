@@ -1,0 +1,12 @@
+{{- with .Values.serving.hfToken }}
+# Scoped HF token for model/dataset pulls. Supplied at deploy time
+# (--set serving.hfToken=...), never committed. Mounted only into serving
+# and ingestion workloads — never the BFF or UI.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: hf-token
+type: Opaque
+stringData:
+  HF_TOKEN: {{ . | quote }}
+{{- end }}

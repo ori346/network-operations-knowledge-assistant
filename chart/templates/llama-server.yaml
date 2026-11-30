@@ -1,0 +1,99 @@
+{{- if eq .Values.serving.device "cpu" }}
+# CPU demo path: llama.cpp llama-server serving the gpt-oss-20b GGUF
+# (MXFP4). The GGUF comes from the shared models volume, populated by the
+# bootstrap fetch-artifacts job, or falls back to MODEL_URL download.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: llama-models
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.serving.cpu.modelsVolumeSize }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llama-server
+  labels:
+    app: llama-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llama-server
+  template:
+    metadata:
+      labels:
+        app: llama-server
+    spec:
+      containers:
+        - name: llama-server
+          image: "{{ include "noka.image" (dict "root" . "component" (dict "image" "noka-llama-server")) }}"
+          ports:
+            - containerPort: 8080
+              protocol: TCP
+          env:
+            # Bootstrap fetch-artifacts writes here (ARTIFACTS_DIR=/artifacts)
+            - name: MODEL_PATH
+              value: {{ .Values.serving.cpu.modelPath | quote }}
+            {{- with .Values.serving.cpu.modelUrl }}
+            - name: MODEL_URL
+              value: {{ . | quote }}
+            {{- end }}
+            - name: CTX_SIZE
+              value: {{ .Values.serving.cpu.ctxSize | quote }}
+            {{- with .Values.serving.hfToken }}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: HF_TOKEN
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 40 # model download on first start is slow
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 10
+          volumeMounts:
+            - name: models
+              mountPath: /artifacts
+          resources:
+            requests:
+              cpu: {{ .Values.serving.cpu.cpuRequest }}
+              memory: {{ .Values.serving.cpu.memoryRequest }}
+            limits:
+              cpu: {{ .Values.serving.cpu.cpuLimit }}
+              memory: {{ .Values.serving.cpu.memoryLimit }}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: llama-models
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llama-server
+  labels:
+    app: llama-server
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      targetPort: 8080
+      protocol: TCP
+      name: http
+  selector:
+    app: llama-server
+{{- end }}

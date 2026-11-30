@@ -1,0 +1,146 @@
+{{- if index .Values "ogx-ai" "enabled" }}
+{{- /* Full OGX run-config, rendered by the parent chart instead of the
+       ogx-ai subchart's own "run-config" ConfigMap (which stays rendered
+       but unmounted). Reason: the subchart (0.8.7, latest upstream) has
+       no values hook for the apis list or extra providers, and its
+       config omits the file_processors API that OGX's vector-store
+       attach flow requires — openai_attach_file_to_vector_store raises
+       "FileProcessor API is required ... not configured" without it.
+       The stanza below mirrors the ogxai/distribution-starter image's
+       own starter run-config (provider inline::auto routes by file
+       type to the bundled docling/markitdown/pypdf processors).
+
+       This template tracks this quickstart's pinned ogx-ai values
+       (single noka-llm model, pgvector, brave/tavily/mcp tool
+       runtime); changing those toggles in ogx-ai values requires
+       updating it here too. */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ogx-run-config
+  labels:
+    app.kubernetes.io/name: ogx-run-config
+    app.kubernetes.io/part-of: {{ .Chart.Name }}
+data:
+  config.yaml: |
+    version: 2
+    image_name: starter
+    apis:
+      - batches
+      - file_processors
+      - files
+      - inference
+      - responses
+      - tool_runtime
+      - vector_io
+    providers:
+      inference:
+      - provider_id: noka-llm
+        provider_type: remote::vllm
+        config:
+          base_url: {{ index .Values "ogx-ai" "models" "noka-llm" "url" }}
+          api_token: {{ index .Values "ogx-ai" "models" "noka-llm" "apiToken" | default "fake" }}
+          max_tokens: {{ index .Values "ogx-ai" "models" "noka-llm" "maxTokens" | default 4096 }}
+          tls_verify: {{ index .Values "ogx-ai" "models" "noka-llm" "tlsVerify" | default false }}
+      - provider_id: sentence-transformers
+        provider_type: inline::sentence-transformers
+      vector_io:
+      - provider_id: pgvector
+        provider_type: remote::pgvector
+        config:
+          host: ${env.POSTGRES_HOST:=pgvector}
+          port: ${env.POSTGRES_PORT:=5432}
+          db: ${env.POSTGRES_DBNAME:=rag_blueprint}
+          user: ${env.POSTGRES_USER:=postgres}
+          password: ${env.POSTGRES_PASSWORD:=rag_password}
+          persistence:
+            namespace: vector_io::pgvector
+            backend: kv_default
+      file_processors:
+      - provider_id: auto
+        provider_type: inline::auto
+      files:
+      - provider_id: meta-reference-files
+        provider_type: inline::localfs
+        config:
+          storage_dir: ${env.FILES_STORAGE_DIR:=~/.llama/distributions/starter/files}
+          metadata_store:
+            table_name: files_metadata
+            backend: sql_default
+      responses:
+      - provider_id: builtin
+        provider_type: inline::builtin
+        config:
+          moderation_endpoint: ${env.MODERATION_ENDPOINT:+}
+          persistence:
+            agent_state:
+              namespace: agents
+              backend: kv_default
+            responses:
+              table_name: responses
+              backend: sql_default
+              max_write_queue_size: 10000
+              num_writers: 4
+      tool_runtime:
+      - provider_id: brave-search
+        provider_type: remote::brave-search
+        config:
+          api_key: ${env.BRAVE_SEARCH_API_KEY:=}
+          max_results: 3
+      - provider_id: tavily-search
+        provider_type: remote::tavily-search
+        config:
+          api_key: ${env.TAVILY_SEARCH_API_KEY:=}
+          max_results: 3
+      - provider_id: model-context-protocol
+        provider_type: remote::model-context-protocol
+      batches:
+      - provider_id: reference
+        provider_type: inline::reference
+        config:
+          sqlstore:
+            table_name: batches
+            backend: sql_default
+    storage:
+      backends:
+        kv_default:
+          type: kv_sqlite
+          db_path: ${env.SQLITE_STORE_DIR:=~/.llama/distributions/starter}/kvstore.db
+        sql_default:
+          type: sql_sqlite
+          db_path: ${env.SQLITE_STORE_DIR:=~/.llama/distributions/starter}/sql_store.db
+      stores:
+        metadata:
+          namespace: registry
+          backend: kv_default
+        inference:
+          table_name: inference_store
+          backend: sql_default
+          max_write_queue_size: 10000
+          num_writers: 4
+        conversations:
+          table_name: openai_conversations
+          backend: sql_default
+    registered_resources:
+      models:
+      - metadata: {}
+        model_id: {{ index .Values "ogx-ai" "models" "noka-llm" "id" }}
+        provider_id: noka-llm
+        model_type: llm
+      vector_dbs: []
+      datasets: []
+      scoring_fns: []
+      benchmarks: []
+      tool_groups:
+      - toolgroup_id: builtin::websearch
+        provider_id: tavily-search
+    server:
+      port: 8321
+    telemetry:
+      enabled: true
+    vector_stores:
+      default_provider_id: pgvector
+      default_embedding_model:
+        provider_id: sentence-transformers
+        model_id: nomic-ai/nomic-embed-text-v1.5
+{{- end }}

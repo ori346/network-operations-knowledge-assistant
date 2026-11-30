@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bff
+  labels:
+    app: bff
+spec:
+  replicas: {{ .Values.bff.replicas }}
+  selector:
+    matchLabels:
+      app: bff
+  template:
+    metadata:
+      labels:
+        app: bff
+    spec:
+      containers:
+        - name: bff
+          image: "{{ include "noka.image" (dict "root" . "component" .Values.bff) }}"
+          ports:
+            - containerPort: 8000
+              protocol: TCP
+          env:
+            - name: OGX_BASE_URL
+              value: http://ogx-ai:8321
+            - name: OGX_MODEL
+              # OGX qualifies custom-provider models as "<provider_id>/<id>";
+              # the alias matches the ogx-ai.models key / ogx-run-config provider.
+              value: {{ printf "noka-llm/%s" .Values.serving.modelId | quote }}
+            - name: OGX_VECTOR_STORE_NAME
+              value: {{ .Values.bff.ogxVectorStoreName | quote }}
+            - name: MODEL_HEALTH_URL
+              value: {{ .Values.bff.modelHealthUrl | quote }}
+            - name: S4_HEALTH_URL
+              value: http://s4:7480
+            {{- if .Values.mlflow.enabled }}
+            - name: MLFLOW_BASE_URL
+              value: {{ .Values.mlflow.trackingUrl | quote }}
+            {{- end }}
+            # MODEL_TIMEOUT_SECONDS, CORS_ORIGINS, chat prompt: BFF defaults
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.bff.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bff # fixed name: the UI nginx.conf upstream is http://bff:8000
+  labels:
+    app: bff
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8000
+      targetPort: 8000
+      protocol: TCP
+      name: http
+  selector:
+    app: bff

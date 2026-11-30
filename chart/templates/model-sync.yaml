@@ -1,0 +1,110 @@
+{{- if index .Values "llm-service" "enabled" }}
+{{- /* Model staging hook (GPU path): mirror the served model into S4
+       once — s3://<bucket>/models/<model-id> — and register it in the
+       platform MLflow registry. Deliberately does NOT mount the
+       model-cache PVC: that volume is RWO with zone-level node affinity
+       (EBS CSI WaitForFirstConsumer), so a separate pod mounting it can
+       be scheduled onto a node the volume is not attached to and block
+       forever on Multi-Attach. Instead the snapshot is fetched from
+       HuggingFace into scratch space and uploaded from there; the S4
+       completion marker makes the whole hook idempotent. */}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: model-sync
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "5"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app: model-sync
+    spec:
+      restartPolicy: Never
+      {{- if .Values.mlflow.enabled }}
+      # Authenticates to the platform MLflow via the mlflow-client SA
+      # (Bearer JWT + X-MLFLOW-WORKSPACE; see mlflow-rbac.yaml).
+      serviceAccountName: {{ .Values.mlflow.serviceAccount }}
+      {{- end }}
+      containers:
+        - name: model-sync
+          image: "{{ include "noka.image" (dict "root" . "component" .Values.bootstrap) }}"
+          command: ["python", "-m", "bootstrap", "sync-model"]
+          env:
+            - name: MODEL_ID
+              value: {{ index .Values "llm-service" "models" "gpt-oss-20b" "id" | quote }}
+            - name: MODEL_SCRATCH_DIR
+              value: /scratch
+            {{- include "noka.s4Env" . | nindent 12 }}
+            {{- if .Values.serving.hfToken }}
+            # Only set when non-empty: an empty token string would break
+            # anonymous access to ungated repos.
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  # Same secret the bootstrap/llama-server jobs read; the
+                  # separate huggingface-secret exists only for the
+                  # llm-service subchart's contract.
+                  name: hf-token
+                  key: HF_TOKEN
+            {{- end }}
+            # huggingface_hub pulls in hf-xet, whose chunk cache lands in
+            # $HOME/.cache (writable layer) on top of the snapshot in
+            # /scratch — double-counted against the ephemeral-storage
+            # limit (observed evictions at >20Gi for a 12.8GiB model).
+            # Plain HTTP downloads keep all bytes inside /scratch.
+            - name: HF_HUB_DISABLE_XET
+              value: "1"
+            {{- if .Values.mlflow.enabled }}
+            # Platform MLflow registration (see packages/bootstrap
+            # mlflow_registry.py for the protocol notes).
+            - name: MLFLOW_TRACKING_URI
+              value: {{ .Values.mlflow.trackingUrl | quote }}
+            - name: MLFLOW_WORKSPACE
+              value: {{ .Release.Namespace | quote }}
+            - name: MLFLOW_MODEL_NAME
+              value: {{ .Values.mlflow.modelName | quote }}
+            {{- /* The serving CA is loaded per-connection by
+                   mlflow_registry (see packages/bootstrap). Deliberately
+                   NOT SSL_CERT_FILE: that env var replaces the CA bundle
+                   process-wide and breaks the HuggingFace download. */}}
+            - name: MLFLOW_CA_FILE
+              value: /etc/mlflow-ca/service-ca.crt
+            {{- end }}
+          volumeMounts:
+            {{- /* Writable scratch for the ~13GB HF snapshot: the container
+                   runs as a non-root UID (restricted SCC) and cannot create
+                   /scratch itself. Counts against the ephemeral-storage
+                   limit above. */}}
+            - name: scratch
+              mountPath: /scratch
+            {{- if .Values.mlflow.enabled }}
+            - name: mlflow-ca
+              mountPath: /etc/mlflow-ca
+              readOnly: true
+            {{- end }}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+              # ~13GB snapshot lands in scratch before the S4 upload.
+              ephemeral-storage: 20Gi
+      volumes:
+        # scratch is mounted unconditionally above — the volumes block
+        # must not be gated on MLflow (only the CA volume is).
+        - name: scratch
+          emptyDir: {}
+        {{- if .Values.mlflow.enabled }}
+        # Service-serving CA for the platform MLflow's TLS cert.
+        - name: mlflow-ca
+          configMap:
+            name: openshift-service-ca.crt
+        {{- end }}
+{{- end }}

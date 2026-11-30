@@ -1,0 +1,29 @@
+{{- if .Values.mlflow.enabled }}
+# Access to the RHOAI platform MLflow (kubernetes-auth): the server
+# authorizes each request via SelfSubjectAccessReview against
+# mlflow.kubeflow.org resources (experiments, registeredmodels, datasets),
+# so the consuming ServiceAccount needs matching RBAC in this namespace.
+# Jobs also need the service CA to trust the TLS endpoint — mount the
+# openshift-service-ca.crt ConfigMap and set REQUESTS_CA_BUNDLE to it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.mlflow.serviceAccount }}
+  labels:
+    app: {{ .Values.mlflow.serviceAccount }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Values.mlflow.serviceAccount }}-edit
+  labels:
+    app: {{ .Values.mlflow.serviceAccount }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mlflow-operator-mlflow-edit
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.mlflow.serviceAccount }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

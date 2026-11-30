@@ -1,0 +1,105 @@
+# OGX run-config for the local compose stack (CPU path). Mirrors the config
+# the ogx-ai Helm chart renders in-cluster: noka-llm points at the compose
+# llama-server service; pgvector provider reads POSTGRES_* env vars.
+version: 2
+image_name: starter
+apis:
+  - batches
+  - files
+  - inference
+  - responses
+  - tool_runtime
+  - vector_io
+providers:
+  inference:
+    - provider_id: noka-llm
+      provider_type: remote::vllm
+      config:
+        base_url: http://llama-server:8080/v1
+        api_token: fake
+        max_tokens: 4096
+        tls_verify: false
+    - provider_id: sentence-transformers
+      provider_type: inline::sentence-transformers
+  vector_io:
+    - provider_id: pgvector
+      provider_type: remote::pgvector
+      config:
+        host: ${env.POSTGRES_HOST:=pgvector}
+        port: ${env.POSTGRES_PORT:=5432}
+        db: ${env.POSTGRES_DBNAME:=rag_blueprint}
+        user: ${env.POSTGRES_USER:=postgres}
+        password: ${env.POSTGRES_PASSWORD:=rag_password}
+        persistence:
+          namespace: vector_io::pgvector
+          backend: kv_default
+  files:
+    - provider_id: meta-reference-files
+      provider_type: inline::localfs
+      config:
+        storage_dir: ${env.FILES_STORAGE_DIR:=~/.llama/distributions/starter/files}
+        metadata_store:
+          table_name: files_metadata
+          backend: sql_default
+  responses:
+    - provider_id: builtin
+      provider_type: inline::builtin
+      config:
+        moderation_endpoint: ${env.MODERATION_ENDPOINT:+}
+        persistence:
+          agent_state:
+            namespace: agents
+            backend: kv_default
+          responses:
+            table_name: responses
+            backend: sql_default
+            max_write_queue_size: 10000
+            num_writers: 4
+  tool_runtime: []
+  batches:
+    - provider_id: reference
+      provider_type: inline::reference
+      config:
+        sqlstore:
+          table_name: batches
+          backend: sql_default
+storage:
+  backends:
+    kv_default:
+      type: kv_sqlite
+      db_path: ${env.SQLITE_STORE_DIR:=~/.llama/distributions/starter}/kvstore.db
+    sql_default:
+      type: sql_sqlite
+      db_path: ${env.SQLITE_STORE_DIR:=~/.llama/distributions/starter}/sql_store.db
+  stores:
+    metadata:
+      namespace: registry
+      backend: kv_default
+    inference:
+      table_name: inference_store
+      backend: sql_default
+      max_write_queue_size: 10000
+      num_writers: 4
+    conversations:
+      table_name: openai_conversations
+      backend: sql_default
+registered_resources:
+  models:
+    - metadata: {}
+      model_id: openai/gpt-oss-20b
+      provider_id: noka-llm
+      model_type: llm
+  vector_dbs: []
+  datasets: []
+  scoring_fns: []
+  benchmarks: []
+  tool_groups: []
+server:
+  port: 8321
+telemetry:
+  enabled: true
+vector_stores:
+  default_provider_id: pgvector
+  default_embedding_model:
+    provider_id: sentence-transformers
+    model_id: nomic-ai/nomic-embed-text-v1.5

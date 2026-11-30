@@ -1,0 +1,44 @@
+# ═══════════════════════════════════════════════════════════════
+# CI overlay for Kind-based PR E2E (GitHub-hosted runners).
+#
+# Used only by `make helm-install-test`. Differences from the default
+# (CPU demo) values:
+#   - No OpenShift Routes (Kind has no Route CRD) — tests run in-cluster
+#     via `helm test`.
+#   - No MLflow RBAC (no RHOAI platform MLflow on Kind; the model-sync
+#     hook is GPU-path-only and never renders here).
+#   - A small public instruct GGUF (~470MB) instead of gpt-oss-20b
+#     (~13GB): GitHub runners have 16GB RAM and limited disk. Chat
+#     quality is not asserted in CI — the E2E checks wiring: deploy,
+#     seed, OGX embeddings, model registration, helm test.
+#   - Runner-sized llama-server resources and volumes.
+# Image tags are NOT set here: helm-install-test passes them via --set
+# (REGISTRY/VERSION Make variables) so builds and deploy share one tag.
+# ═══════════════════════════════════════════════════════════════
+
+ui:
+  route:
+    enabled: false
+
+mlflow:
+  enabled: false
+
+serving:
+  cpu:
+    modelPath: /artifacts/models/ci-model.gguf
+    modelUrl: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+    ctxSize: 4096
+    memoryRequest: 512Mi
+    memoryLimit: 1Gi
+    cpuRequest: 500m
+    cpuLimit: "2"
+    modelsVolumeSize: 2Gi
+
+ogx-ai:
+  route:
+    enabled: false
+
+aws-compatible-storage:
+  storage:
+    data:
+      size: 2Gi

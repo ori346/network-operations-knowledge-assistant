@@ -1,0 +1,40 @@
+# Corpus seeding: chunk + embed the S4 demo corpus into the OGX vector
+# store (OGX auto-chunks and auto-embeds on file attach). Replaces the
+# ingestion-pipeline subchart, which requires a full Data Science Pipeline
+# Application. Runs after the bootstrap job (hook weight 5 > 0).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: seed
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "5"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app: seed
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: seed
+          image: "{{ include "noka.image" (dict "root" . "component" .Values.bootstrap) }}"
+          command: ["python", "-m", "bootstrap", "seed-corpus"]
+          env:
+            - name: OGX_BASE_URL
+              value: http://ogx-ai:8321
+            # Same store the BFF resolves (bff.ogxVectorStoreName): the
+            # seed job creates it, the BFF reads it — one knob for both.
+            - name: OGX_VECTOR_STORE_NAME
+              value: {{ .Values.bff.ogxVectorStoreName | quote }}
+            {{- include "noka.s4Env" . | nindent 12 }}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi

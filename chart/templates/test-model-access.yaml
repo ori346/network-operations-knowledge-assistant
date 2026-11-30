@@ -1,0 +1,42 @@
+# Helm test hook (helm test <release>): verifies OGX is up and the serving
+# model is registered before any chat traffic. ubi-minimal ships curl-minimal.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "{{ .Release.Name }}-test-model-access"
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  annotations:
+    "helm.sh/hook": test
+spec:
+  restartPolicy: Never
+  containers:
+    - name: test-model
+      image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+      # Satisfy PodSecurity "restricted:latest" (namespace enforce level):
+      # the SCC would inject these, but explicit values avoid admission warnings.
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      command:
+        - /bin/sh
+        - -c
+        - |
+          set -e
+          echo "Waiting for OGX..."
+          until curl -sf --max-time 5 http://ogx-ai:8321/v1/health; do sleep 5; done
+          echo
+          echo "Registered models:"
+          curl -sf http://ogx-ai:8321/v1/models
+          echo
+          if curl -sf http://ogx-ai:8321/v1/models | grep -q "{{ .Values.serving.modelId }}"; then
+            echo "SUCCESS: model {{ .Values.serving.modelId }} is registered in OGX."
+          else
+            echo "FAILED: model {{ .Values.serving.modelId }} not registered in OGX."
+            exit 1
+          fi

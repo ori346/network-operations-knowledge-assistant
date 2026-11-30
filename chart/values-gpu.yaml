@@ -1,0 +1,21 @@
+---
+# GPU path — vLLM + KServe (llm-service subchart) serving gpt-oss-20b.
+# Layered on chart/values.yaml:  -f chart/values-gpu.yaml
+serving:
+  device: gpu
+
+llm-service:
+  enabled: true
+
+# llama-server (CPU) templates are not rendered when device != cpu.
+
+ogx-ai:
+  models:
+    noka-llm:
+      enabled: true
+      # InferenceService Service created by the llm-service subchart
+      url: http://gpt-oss-20b-vllm:80/v1
+
+bff:
+  # vLLM/KServe predictor health endpoint (replaces llama-server /health)
+  modelHealthUrl: http://gpt-oss-20b-vllm:80/health

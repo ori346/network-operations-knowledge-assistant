@@ -1,0 +1,30 @@
+apiVersion: v2
+name: network-operations-knowledge-assistant
+description: RAG chatbot for telecom NOC engineers — OGX RAG over pgvector, gpt-oss-20b serving (GPU vLLM via KServe / CPU llama.cpp)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+maintainers:
+  - name: ori346
+dependencies:
+  # PostgreSQL 16 + pgvector extension — OGX vector_io provider.
+  - name: pgvector
+    version: 0.5.9
+    repository: https://rh-ai-quickstart.github.io/ai-architecture-charts
+    condition: pgvector.enabled
+  # OGX (formerly Llama Stack) — /v1/responses with file_search, inline
+  # sentence-transformers embeddings, pgvector vector_io provider.
+  - name: ogx-ai
+    version: 0.8.7
+    repository: https://rh-ai-quickstart.github.io/ai-architecture-charts
+    condition: ogx-ai.enabled
+  # S4 — S3-compatible object storage for corpus and artifacts.
+  - name: aws-compatible-storage
+    version: 0.2.0
+    repository: https://rh-ai-quickstart.github.io/ai-architecture-charts
+    condition: aws-compatible-storage.enabled
+  # vLLM + KServe InferenceService — GPU serving path only.
+  - name: llm-service
+    version: 0.5.13
+    repository: https://rh-ai-quickstart.github.io/ai-architecture-charts
+    condition: llm-service.enabled

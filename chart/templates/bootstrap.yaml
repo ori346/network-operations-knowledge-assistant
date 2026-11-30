@@ -1,0 +1,62 @@
+# One-shot bootstrap: uploads the demo corpus (baked into the image) to S4;
+# on the CPU path it also fetches pre-built artifacts (model GGUF) onto the
+# shared models volume. Runs as a Helm hook on install and upgrade.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bootstrap
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        app: bootstrap
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: bootstrap
+          image: "{{ include "noka.image" (dict "root" . "component" .Values.bootstrap) }}"
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              python -m bootstrap upload-corpus
+              {{- if eq .Values.serving.device "cpu" }}
+              python -m bootstrap fetch-artifacts || echo "no pre-built artifacts in S4 yet (llama-server will fall back to MODEL_URL)"
+              {{- end }}
+          env:
+            {{- include "noka.s4Env" . | nindent 12 }}
+            {{- if eq .Values.serving.device "cpu" }}
+            - name: ARTIFACTS_DIR
+              value: /artifacts
+            {{- end }}
+            {{- with .Values.serving.hfToken }}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: HF_TOKEN
+            {{- end }}
+          {{- if eq .Values.serving.device "cpu" }}
+          volumeMounts:
+            - name: models
+              mountPath: /artifacts
+          {{- end }}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+      {{- if eq .Values.serving.device "cpu" }}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: llama-models
+      {{- end }}
