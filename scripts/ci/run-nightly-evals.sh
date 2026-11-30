@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# Nightly LLM evals against a deployed NOKA release (CPU path).
+# Nightly LLM evals against a deployed NOKA release (vLLM serving paths;
+# falls back to the cpu-dev llama-server when it is the deployed stack).
 #
 # Run via `make evals-run` from the repo root. Prerequisites:
 #   - oc logged in to the cluster holding the release
 #   - NAMESPACE (required), HELM_RELEASE (default: noka)
+#   - helm logged in to the same cluster (reads the release's values to
+#     detect the deployed serving stack)
 #   - HF_TOKEN in the environment (read scope) for the GSMA/ot-lite
 #     dataset pull done by lm-eval
 # Consumed by the eval harness:
-#   - EVAL_MODEL_NAME (default: gpt-oss-20b) — served model id for both
-#     lm-eval MCQ legs and the RAGAS judge (unless BASE_MODEL_NAME /
-#     TUNED_MODEL_NAME override a leg)
+#   - EVAL_MODEL_NAME (default: the deployed stack's served model id —
+#     openai/gpt-oss-20b on the vLLM paths, gpt-oss-20b on the cpu-dev
+#     llama-server) for both lm-eval MCQ legs and the RAGAS judge (unless
+#     BASE_MODEL_NAME / TUNED_MODEL_NAME override a leg)
 #   - BASE_MODEL_URL / BASE_MODEL_NAME — base (pre-OSFT) model endpoint
 #   - TUNED_MODEL_URL / TUNED_MODEL_NAME — tuned model endpoint
-#     Both default to the port-forwarded llama-server: until a separate
+#     Both default to the port-forwarded model server: until a separate
 #     tuned endpoint is deployed (see APPENG-7098) the two legs coincide
 #     and the OSFT delta reports as 0. Point them at different endpoints
 #     (e.g. a second port-forward on another local port) to measure the
@@ -28,7 +32,51 @@ set -euo pipefail
 
 NAMESPACE="${NAMESPACE:?NAMESPACE must be set}"
 HELM_RELEASE="${HELM_RELEASE:-noka}"
-EVAL_MODEL_NAME="${EVAL_MODEL_NAME:-gpt-oss-20b}"
+
+# Which model-server Service the release exposes, resolved from the
+# release itself — NOT from a namespace-wide Service probe: a cpu/gpu
+# release and a cpu-dev release render disjoint Service sets, so two
+# releases can share a namespace and a probe would silently target the
+# other release's stack. The real serving paths (cpu/gpu) serve the
+# vLLM/KServe predictor as gpt-oss-20b-vllm (port 80); the cpu-dev flag
+# keeps the self-serve llama-server (port 8080). vLLM validates the
+# requested model name on every call (404 on mismatch), so the default
+# eval model id must follow the deployed stack's --served-model-name
+# (openai/gpt-oss-20b); llama.cpp ignores the model field, so its
+# fallback keeps the bare gpt-oss-20b. helm is already a prerequisite of
+# every deploy target that produced the release.
+if ! RELEASE_VALUES="$(helm get values "$HELM_RELEASE" -n "$NAMESPACE" -a -o json)"; then
+    echo "ERROR: cannot read Helm release ${HELM_RELEASE} in namespace ${NAMESPACE} — is the release deployed?" >&2
+    exit 1
+fi
+SERVING_DEVICE="$(printf '%s' "$RELEASE_VALUES" | python3 -c \
+    'import json,sys; print(json.load(sys.stdin).get("serving",{}).get("device","cpu"))')"
+case "$SERVING_DEVICE" in
+    cpu|gpu)
+        MODEL_SVC=gpt-oss-20b-vllm
+        MODEL_SVC_PORT=80
+        DEFAULT_EVAL_MODEL_NAME=openai/gpt-oss-20b
+        ;;
+    cpu-dev)
+        MODEL_SVC=llama-server
+        MODEL_SVC_PORT=8080
+        DEFAULT_EVAL_MODEL_NAME=gpt-oss-20b
+        ;;
+    *)
+        echo "ERROR: release ${HELM_RELEASE} has unsupported serving.device '${SERVING_DEVICE}'" >&2
+        exit 1
+        ;;
+esac
+# Fail early and loudly (not at the first eval request) when the expected
+# Service is missing; re-run oc with stderr shown so an auth failure is
+# distinguishable from a plain NotFound.
+if ! oc get svc -n "$NAMESPACE" "$MODEL_SVC" >/dev/null 2>&1; then
+    echo "ERROR: expected Service ${MODEL_SVC} (serving.device=${SERVING_DEVICE}) not found in namespace ${NAMESPACE}:" >&2
+    oc get svc -n "$NAMESPACE" "$MODEL_SVC" >&2 || true
+    exit 1
+fi
+
+EVAL_MODEL_NAME="${EVAL_MODEL_NAME:-$DEFAULT_EVAL_MODEL_NAME}"
 DEFAULT_MODEL_URL="http://localhost:8080"
 BASE_MODEL_URL="${BASE_MODEL_URL:-$DEFAULT_MODEL_URL}"
 BASE_MODEL_NAME="${BASE_MODEL_NAME:-$EVAL_MODEL_NAME}"
@@ -58,11 +106,12 @@ cd "$evals_dir"
 UI_HOST="$(oc get route ui -n "$NAMESPACE" -o jsonpath='{.spec.host}')"
 echo "BFF via UI route: https://${UI_HOST}"
 
-# The llama-server Service is cluster-internal: port-forward it locally
-# only when some consumer actually targets the default local endpoint
-# (an MCQ leg, or the RAGAS judge default, which follows the tuned URL).
-# Endpoints overridden via BASE_MODEL_URL / TUNED_MODEL_URL (e.g. a second
-# port-forward on another local port) bypass the port-forward entirely.
+# The model-server Service ($MODEL_SVC, detected above) is
+# cluster-internal: port-forward it locally only when some consumer
+# actually targets the default local endpoint (an MCQ leg, or the RAGAS
+# judge default, which follows the tuned URL). Endpoints overridden via
+# BASE_MODEL_URL / TUNED_MODEL_URL (e.g. a second port-forward on another
+# local port) bypass the port-forward entirely.
 needs_port_forward() {
     [ "$BASE_MODEL_URL" = "$DEFAULT_MODEL_URL" ] ||
         [ "$TUNED_MODEL_URL" = "$DEFAULT_MODEL_URL" ] ||
@@ -70,18 +119,18 @@ needs_port_forward() {
 }
 
 if needs_port_forward; then
-    oc port-forward -n "$NAMESPACE" svc/llama-server 8080:8080 >/dev/null 2>&1 &
+    oc port-forward -n "$NAMESPACE" "svc/${MODEL_SVC}" "8080:${MODEL_SVC_PORT}" >/dev/null 2>&1 &
     PORT_FORWARD_PID=$!
     trap 'kill $PORT_FORWARD_PID 2>/dev/null || true' EXIT
 
-    echo "Waiting for llama-server on ${DEFAULT_MODEL_URL} ..."
+    echo "Waiting for ${MODEL_SVC} on ${DEFAULT_MODEL_URL} ..."
     ready=0
     for _ in $(seq 1 30); do
         if curl -sf "$DEFAULT_MODEL_URL/health" >/dev/null; then ready=1; break; fi
         sleep 2
     done
     if [ "$ready" -ne 1 ]; then
-        echo "ERROR: llama-server not reachable via port-forward" >&2
+        echo "ERROR: ${MODEL_SVC} not reachable via port-forward" >&2
         exit 1
     fi
 fi
