@@ -43,7 +43,10 @@ serving:
     # Spec: 16Gi pod (~15GB working set at 8k context)
     memoryRequest: 12Gi
     memoryLimit: 16Gi
-    cpuRequest: "2"
+    # Request only what's needed for steady-state: llama.cpp inference on
+    # CPU is memory-bound, and shared dev clusters run near 100% CPU-request
+    # commitment. The limit (not the request) governs burst capacity.
+    cpuRequest: "1"
     cpuLimit: "8"
     # -- Shared volume for the bootstrap fetch-artifacts job -> llama-server.
     modelsVolumeSize: 25Gi
