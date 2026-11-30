@@ -1,0 +1,60 @@
+# Kind-based PR E2E: deploys the CPU demo path with the CI overlay
+# (chart/values-ci.yaml — no Routes, small public GGUF, no MLflow) into a
+# Kind cluster with a local registry, then runs the in-cluster smoke
+# (`make test-short-e2e`). Needs no repository secrets or variables.
+name: Pull Request - Integration + End to End Tests
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 2 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  E2E_NAMESPACE: test
+
+jobs:
+  e2e-tests:
+    name: Run e2e tests (Kind)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.ref || github.ref }}
+
+      # Image builds are self-contained Containerfiles (no host uv/pnpm
+      # needed); helm and kubectl ship on the ubuntu-latest runner. The
+      # llama-server image compiles llama.cpp from source, so the build
+      # is slow — hence the generous deploy timeout.
+      - name: Setup and deploy
+        uses: ./.github/actions/setup-and-deploy
+        timeout-minutes: 45
+        with:
+          repo_url: https://github.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          namespace: ${{ env.E2E_NAMESPACE }}
+          use_kind: true
+          build_images: true
+          deploy_command: "make helm-install-test"
+          build_images_command: "make build-all-images CONTAINER_TOOL=docker"
+          push_images_command: "make push-all-images CONTAINER_TOOL=docker"
+
+      - name: Run tests
+        uses: ./.github/actions/run-quickstart-tests
+        timeout-minutes: 30
+        with:
+          test_command: "make test-short-e2e"
+
+      - name: Cleanup
+        if: always()
+        uses: ./.github/actions/cleanup
+        with:
+          cleanup_command: "make undeploy"

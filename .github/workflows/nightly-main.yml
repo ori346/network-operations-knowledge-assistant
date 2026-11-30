@@ -1,0 +1,13 @@
+name: Nightly - Network Operations Knowledge Assistant (main)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * *"
+
+jobs:
+  test:
+    uses: ./.github/workflows/test-network-operations-knowledge-assistant.yml
+    with:
+      branch: main
+    secrets: inherit

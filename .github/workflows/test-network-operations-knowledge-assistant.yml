@@ -1,0 +1,65 @@
+# Reusable nightly test: deploys the quickstart (CPU demo path) into a
+# real OpenShift namespace, runs the smoke verification plus the LLM
+# evals, and tears the release down again. Called by nightly-main.yml
+# (and manually dispatchable). Requires repository secrets PROD_TOKEN /
+# PROD_SERVER (see scripts/ci/setup-nightly-namespace.sh) and HF_TOKEN
+# (read scope, GSMA/ot-lite dataset pull for lm-eval).
+name: Test - Network Operations Knowledge Assistant (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      branch:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch to deploy and test
+        default: main
+        type: string
+
+concurrency:
+  group: network-operations-knowledge-assistant-ci-testing
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: network-operations-knowledge-assistant (${{ inputs.branch }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # helm and oc ship on the ubuntu-latest runner image; the deploy
+      # uses prebuilt org-registry images published by build-and-push.
+      # CREATE_NAMESPACE is cleared because the pre-provisioned CI
+      # ServiceAccount cannot query/create Namespace objects, and
+      # mlflow RBAC is disabled: binding the platform MLflow ClusterRole
+      # would fail the RBAC escalation check for a namespace-only admin.
+      - name: Setup and deploy
+        uses: ./.github/actions/setup-and-deploy
+        timeout-minutes: 45
+        with:
+          repo_url: https://github.com/${{ github.repository }}
+          ref: ${{ inputs.branch }}
+          namespace: network-operations-knowledge-assistant-ci-project-1
+          deploy_command: 'make deploy CREATE_NAMESPACE= HELM_SET="--set mlflow.enabled=false"'
+        env:
+          PROD_TOKEN: ${{ secrets.PROD_TOKEN }}
+          PROD_SERVER: ${{ secrets.PROD_SERVER }}
+
+      - name: Run tests
+        uses: ./.github/actions/run-quickstart-tests
+        timeout-minutes: 60
+        with:
+          test_command: "make verify-deploy && make evals-run"
+          upload_results: "packages/evals/eval-results"
+          upload_retention_days: 30
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+      - name: Cleanup
+        if: always()
+        uses: ./.github/actions/cleanup
+        with:
+          cleanup_command: "make undeploy"

@@ -1,0 +1,58 @@
+name: Pull Request - Quality Checks & Unit Tests
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  code-quality-check:
+    name: Code Quality Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The repo uses uv per-package (no UV_VERSION pin in the Makefile);
+      # setup-uv installs the latest stable uv.
+      - uses: astral-sh/setup-uv@v6
+      # pnpm version comes from package.json's packageManager field.
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          cache: pnpm
+      - run: make setup
+      - run: make lint
+      - run: make typecheck
+
+  helm-validation:
+    name: Helm lint and render (cpu + gpu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: azure/setup-helm@v4
+      - run: make helm-lint
+      - run: make helm-template
+
+  pull-request-tests:
+    name: Run unit-tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          cache: pnpm
+      - run: make setup
+      - run: make test
