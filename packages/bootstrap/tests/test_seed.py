@@ -182,6 +182,20 @@ def test_seed_raises_on_empty_corpus_without_touching_ft_dataset(tmp_path):
     assert (BUCKET, FT_DATASET_KEY) not in s3.objects
 
 
+def test_seed_raises_when_objects_exist_but_none_are_markdown(tmp_path):
+    """The remedy for non-markdown objects is not 'run upload-corpus'."""
+    s3 = FakeS3Client()
+    s3.create_bucket(BUCKET)
+    s3._put(BUCKET, "corpus/ran/gnb.pdf", b"%PDF-1.4")
+
+    with pytest.raises(SeedError, match="none are markdown"):
+        seed_corpus(
+            settings=make_settings(), vector_store_name=STORE_NAME, ogx=FakeOgxClient(), client=s3
+        )
+
+    assert (BUCKET, FT_DATASET_KEY) not in s3.objects
+
+
 def test_seed_refuses_to_overwrite_ft_dataset_with_zero_rows(tmp_path):
     s3 = FakeS3Client()
     s3.create_bucket(BUCKET)
@@ -214,3 +228,84 @@ def test_seed_raises_when_ogx_never_becomes_healthy(tmp_path, monkeypatch):
 
     with pytest.raises(SeedError, match="not healthy"):
         seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+
+VENDOR_MD = b"# vendor escalation\n\nOpen a TAC case per the contract.\n"
+
+
+def test_seed_ingests_documents_prefix(tmp_path):
+    """Proprietary documents under documents/ flow through the same parse."""
+    s3, ogx = make_clients(tmp_path)
+    s3._put(BUCKET, "documents/escalation/vendor.md", VENDOR_MD)
+
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
+    )
+
+    vendor_names = expected_chunk_names("escalation/vendor.md", VENDOR_MD)
+    assert set(vendor_names) <= set(results)
+    assert {row["domain"] for row in ft_rows(s3)} == {"general", "ran", "escalation"}
+
+
+def test_seed_skips_non_markdown_alongside_ingestable_ones(tmp_path):
+    """Formats parse_markdown cannot handle are skipped, not fatal."""
+    s3, ogx = make_clients(tmp_path)
+    s3._put(BUCKET, "documents/escalation/manual.pdf", b"%PDF-1.7 binary")
+    s3._put(
+        BUCKET, "documents/escalation/notes.md", b"# escalation notes\n\nA paragraph of notes.\n"
+    )
+
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
+    )
+
+    assert "manual.pdf" not in {name.split("#")[0] for name in results}
+    assert "escalation/notes" in {name.split("#")[0] for name in results}
+    assert len(results) == 4  # the runbooks' chunks + one notes chunk
+
+
+def test_seed_raises_when_a_prefix_holds_only_non_markdown(tmp_path):
+    """An operator prefix of only PDFs must not be masked by the demo corpus."""
+    s3, ogx = make_clients(tmp_path)
+    s3._put(BUCKET, "documents/escalation/manual.pdf", b"%PDF-1.7 binary")
+
+    with pytest.raises(SeedError, match=r"documents/ but none are markdown"):
+        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+    assert (BUCKET, FT_DATASET_KEY) not in s3.objects
+
+
+def test_seed_raises_on_cross_prefix_name_collision(tmp_path):
+    """Same relative name under two prefixes would supersede chunks — refuse."""
+    s3, ogx = make_clients(tmp_path)
+    s3._put(BUCKET, "documents/core.md", b"# some other document")
+
+    with pytest.raises(SeedError, match="same document name"):
+        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+
+class PaginatingS3Client(FakeS3Client):
+    """Serves list_objects_v2 in one-key pages via the continuation token."""
+
+    def list_objects_v2(self, Bucket, Prefix="", ContinuationToken=None, **_):  # noqa: N803
+        keys = sorted(key for b, key in self.objects if b == Bucket and key.startswith(Prefix))
+        index = 0 if ContinuationToken is None else int(ContinuationToken)
+        page = keys[index : index + 1]
+        response = {"Contents": [{"Key": key} for key in page]}
+        if index + 1 < len(keys):
+            response["NextContinuationToken"] = str(index + 1)
+        return response
+
+
+def test_seed_ingests_a_corpus_larger_than_one_list_page(tmp_path):
+    """list_objects_v2 caps at 1000 keys — pagination must be followed."""
+    s3 = PaginatingS3Client()
+    s3.create_bucket(BUCKET)
+    s3._put(BUCKET, "corpus/core.md", CORE_MD)
+    s3._put(BUCKET, "corpus/ran/gnb.md", GNB_MD)
+
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=FakeOgxClient(), client=s3
+    )
+
+    assert len(results) == 3  # both runbooks made it through the one-key pages
