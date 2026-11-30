@@ -1,0 +1,53 @@
+# llama-server (llama.cpp) serving container for the local dev model.
+# CPU build — the quickstart's development default. GPU users extend this
+# with the appropriate build flags (see README).
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.6 AS builder
+
+RUN microdnf install -y \
+        ca-certificates \
+        cmake \
+        gcc \
+        gcc-c++ \
+        git \
+        make \
+        python3 \
+    && microdnf clean all
+
+ARG LLAMA_CPP_VERSION=b6310
+RUN git clone --depth 1 --branch "${LLAMA_CPP_VERSION}" \
+        https://github.com/ggml-org/llama.cpp /src/llama.cpp \
+    && cmake -S /src/llama.cpp -B /src/llama.cpp/build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DLLAMA_BUILD_TESTS=OFF \
+        -DLLAMA_BUILD_EXAMPLES=OFF \
+        -DLLAMA_BUILD_SERVER=ON \
+        -DLLAMA_CURL=OFF \
+        # Native CPU detection would enable AVX-VNNI, which the el9
+        # assembler cannot build — and would tie the image to the build
+        # host's CPU. AVX2 is a portable baseline for x86-64.
+        -DGGML_NATIVE=OFF \
+        -DGGML_AVX2=ON \
+    && cmake --build /src/llama.cpp/build --target llama-server -j"$(nproc)"
+
+
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.6
+
+# Copy the whole bin dir: llama-server links against the sibling shared
+# libraries (libggml*.so, libllama.so, libmtmd.so) built next to it.
+COPY --from=builder /src/llama.cpp/build/bin /usr/local/bin
+# The dynamic linker does not search /usr/local/bin by default.
+ENV LD_LIBRARY_PATH=/usr/local/bin
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+
+RUN chmod +x /usr/local/bin/entrypoint.sh \
+    # curl-minimal ships in the ubi-minimal base; installing full curl
+    # conflicts with it. libgomp is the OpenMP runtime llama-server needs.
+    && microdnf install -y ca-certificates libgomp \
+    && microdnf clean all \
+    && useradd -u 1001 -r -m -d /home/llama llama
+
+USER 1001
+
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
