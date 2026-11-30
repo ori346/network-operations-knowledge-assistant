@@ -35,7 +35,6 @@ eval-results/
 .codex
 .cursor
 graphify-out
-.qs-factory
 
 # Agent fleet runtime artifacts
 agent-fleet/work/
