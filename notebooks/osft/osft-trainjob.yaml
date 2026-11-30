@@ -1,0 +1,55 @@
+# OSFT TrainJob skeleton — GPU-path reference stub.
+#
+# Applied by notebooks/osft/osft_finetune.ipynb (or via the OpenShift AI
+# Training Hub UI). Requires the Red Hat Training Operator and a GPU node.
+#
+# OSFT (orthogonal softmax fine-tuning) updates only an orthogonal subspace of
+# the model weights. unfreeze_rank_ratio 0.2-0.3 is the recommended range:
+# large enough to absorb the runbook knowledge, small enough to preserve the
+# base model's general telecom knowledge (which the lm-eval MCQ leg measures).
+apiVersion: trainer.kubeflow.org/v1alpha1
+kind: TrainJob
+metadata:
+  name: noka-osft-gpt-oss-20b
+  labels:
+    app.kubernetes.io/name: noka-osft
+    app.kubernetes.io/part-of: network-operations-knowledge-assistant
+spec:
+  runtimeRef:
+    name: training-runtime   # built-in CPU/GPU runtime from the Training Operator
+  trainer:
+    resources:
+      perReplica:
+        requests:
+          cpu: "8"
+          memory: 48Gi
+          nvidia.com/gpu: "1"
+    # Custom trainer step — replace image with your built OSFT trainer image.
+    trainer:
+      image: quay.io/example/noka-osft-trainer:latest
+      command:
+        - python
+        - -m
+        - noka_osft.train
+        - --base-model=gpt-oss-20b
+        - --train-data-path=/data/sdg/sdg_output.jsonl
+        - --output-dir=/output/model
+        - --unfreeze-rank-ratio=0.25
+        - --epochs=3
+        - --effective-batch-size=32
+        - --learning-rate=1e-4
+      env:
+        - name: HOME
+          value: /tmp
+      volumeMounts:
+        - name: artifacts
+          mountPath: /data
+        - name: model-output
+          mountPath: /output
+  volumes:
+    - name: artifacts
+      persistentVolumeClaim:
+        claimName: noka-artifacts   # holds sdg/sdg_output.jsonl (from S4)
+    - name: model-output
+      persistentVolumeClaim:
+        claimName: noka-model-output

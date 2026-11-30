@@ -1,0 +1,27 @@
+# Notebooks (GPU path — reference stubs)
+
+These notebooks cover the **GPU-path** stages of the quickstart that cannot
+run on the CPU-only development default. They are written to run in an
+**OpenShift AI Workbench** with a GPU accelerator profile and a served
+teacher model. Nothing here is needed for the local CPU vertical slice.
+
+| Notebook | Stage | Purpose |
+|----------|-------|---------|
+| [`sdg/knowledge_tuning.ipynb`](sdg/knowledge_tuning.ipynb) | Synthetic data generation | Turn the NOC runbook corpus into instruction/completion pairs using SDG Hub's built-in `knowledge_infusion` flows |
+| [`osft/osft_finetune.ipynb`](osft/osft_finetune.ipynb) | Fine-tuning | Orchestrate OSFT (orthogonal SFT) training of the base model on the generated data, via a `TrainJob` |
+
+The overall GPU pipeline is:
+
+```
+corpus/runbooks/*.md
+        │  sdg/knowledge_tuning.ipynb   (SDG Hub, teacher = gpt-oss-120b via vLLM)
+        ▼
+sdg_output.jsonl  ──►  S4 bucket (sdg/ prefix)
+        │  osft/osft_finetune.ipynb    (TrainJob → Training Hub)
+        ▼
+fine-tuned model  ──►  model registry  ──►  promoted after evals-gate passes
+```
+
+The promotion gate lives in `packages/evals` — the fine-tuned model must score
+≥ 0.70 composite (0.5 × telecom MCQ accuracy + 0.5 × RAGAS mean) before it
+replaces the served model.
