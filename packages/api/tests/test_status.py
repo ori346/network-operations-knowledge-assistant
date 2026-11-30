@@ -1,0 +1,134 @@
+"""Services-status endpoint tests: probes, degradation, unknown config."""
+
+import httpx
+import respx
+from httpx import Response
+
+OGX_HEALTH_URL = "http://ogx-test:8321/v1/health"
+MODEL_HEALTH_URL = "http://llama-server:8080/health"
+S4_HEALTH_URL = "http://s4:7480"
+
+EXPECTED_SERVICES = {"bff", "ogx", "model", "vector-store", "s4", "mlflow"}
+
+
+def service_entry(body: dict, name: str) -> dict:
+    return next(service for service in body["services"] if service["name"] == name)
+
+
+def mock_up(url: str) -> None:
+    respx.get(url).mock(return_value=Response(200))
+
+
+@respx.mock
+def test_status_all_configured_services_up(client):
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+
+    response = client.get("/api/status")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert {service["name"] for service in body["services"]} == EXPECTED_SERVICES
+    probed = [service for service in body["services"] if service["name"] != "mlflow"]
+    assert all(service["status"] == "up" for service in probed)
+    # bff (self) and vector-store (name lookup) are not plain HTTP probes
+    http_probed = [service for service in probed if service["name"] not in {"vector-store", "bff"}]
+    assert all(service["latency_ms"] is not None for service in http_probed)
+    assert body["checked_at"] > 0
+
+
+@respx.mock
+def test_status_reports_unreachable_services_as_degraded(client):
+    mock_up(OGX_HEALTH_URL)
+    respx.get(MODEL_HEALTH_URL).mock(side_effect=httpx.ConnectError("refused"))
+    respx.get(S4_HEALTH_URL).mock(side_effect=httpx.ConnectError("refused"))
+
+    body = client.get("/api/status").json()
+
+    assert body["status"] == "degraded"
+    assert set(body["unavailable"]) == {"model", "s4"}
+    assert service_entry(body, "model")["status"] == "down"
+    assert "refused" in service_entry(body, "model")["detail"]
+
+
+@respx.mock
+def test_status_treats_http_500_as_down(client):
+    respx.get(OGX_HEALTH_URL).mock(return_value=Response(500))
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+
+    body = client.get("/api/status").json()
+
+    assert body["status"] == "degraded"
+    assert service_entry(body, "ogx")["status"] == "down"
+    assert "HTTP 500" in service_entry(body, "ogx")["detail"]
+
+
+@respx.mock
+def test_status_mlflow_probes_the_mlflow_health_path(client):
+    # The RHOAI platform MLflow 404s at the tracking URL root; only
+    # <base>/mlflow/health answers 200. The probe must use the health path
+    # (a root mock returning 404 proves the root is not what was probed).
+    client.app.state.settings.mlflow_base_url = "http://mlflow-test:8443"
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+    respx.get("http://mlflow-test:8443/mlflow/health").mock(return_value=Response(200))
+    respx.get("http://mlflow-test:8443/").mock(return_value=Response(404))
+
+    body = client.get("/api/status").json()
+
+    mlflow = service_entry(body, "mlflow")
+    assert mlflow["status"] == "up"
+    assert mlflow["detail"] == "HTTP 200"
+    assert "mlflow" not in body["unavailable"]
+
+
+@respx.mock
+def test_status_mlflow_404_is_down(client):
+    # Regression: a 404 from a health endpoint must read as down, not up.
+    client.app.state.settings.mlflow_base_url = "http://mlflow-test:8443"
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+    respx.get("http://mlflow-test:8443/mlflow/health").mock(return_value=Response(404))
+
+    body = client.get("/api/status").json()
+
+    mlflow = service_entry(body, "mlflow")
+    assert mlflow["status"] == "down"
+    assert "HTTP 404" in mlflow["detail"]
+    assert "mlflow" in body["unavailable"]
+
+
+@respx.mock
+def test_status_mlflow_unconfigured_is_unknown(client):
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+
+    body = client.get("/api/status").json()
+
+    mlflow = service_entry(body, "mlflow")
+    assert mlflow["status"] == "unknown"
+    assert mlflow["detail"] == "not configured"
+    assert "mlflow" not in body["unavailable"]
+
+
+@respx.mock
+def test_status_vector_store_down_when_not_seeded(client):
+    client.app.state.settings.ogx_vector_store_id = ""
+    respx.get("http://ogx-test:8321/v1/vector_stores").mock(
+        return_value=Response(200, json={"data": [], "has_more": False})
+    )
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+
+    body = client.get("/api/status").json()
+
+    vector_store = service_entry(body, "vector-store")
+    assert vector_store["status"] == "down"
+    assert "seed" in vector_store["detail"]

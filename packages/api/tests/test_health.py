@@ -1,0 +1,46 @@
+"""Health and readiness endpoint tests."""
+
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+
+def test_health_reports_service_and_version(client):
+    response = client.get("/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["service"] == "noka-bff"
+    assert body["version"]
+
+
+def test_ready_always_passes_with_informational_checks(client):
+    response = client.get("/ready")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ready"
+    assert body["checks"] == {"ogx": True, "model": True, "vector-store": True}
+
+
+def test_ready_counts_name_configured_store():
+    """A store configured by name only (no explicit id) counts too.
+
+    The cluster deployment resolves the store by name — the seed job
+    creates it and OGX assigns the id — so /ready must not report
+    vector-store as unconfigured there.
+    """
+    env = {
+        "OGX_BASE_URL": "http://ogx-test:8321",
+        "OGX_MODEL": "test-model",
+        "OGX_VECTOR_STORE_NAME": "noc-corpus",
+    }
+    with patch.dict("os.environ", env, clear=False):
+        import os
+
+        os.environ.pop("OGX_VECTOR_STORE_ID", None)
+        from noka_bff import create_app
+
+        app = create_app()
+        with TestClient(app) as name_only:
+            body = name_only.get("/ready").json()
+    assert body["checks"]["vector-store"] is True

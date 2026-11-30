@@ -1,0 +1,132 @@
+"""Chat endpoint tests: streaming, citations, degradation."""
+
+import json
+
+import respx
+from httpx import Response
+
+from tests.conftest import parse_sse
+
+RESPONSES_URL = "http://ogx-test:8321/v1/responses"
+
+OGX_SSE_BODY = "\n".join(
+    [
+        'data: {"type": "response.output_text.delta", "delta": "Check the "}',
+        'data: {"type": "response.output_text.delta", "delta": "BGP flap runbook."}',
+        "data: [DONE]",
+        "data: "
+        + json.dumps(
+            {
+                "type": "response.completed",
+                "response": {
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "annotations": [
+                                        {
+                                            "type": "file_citation",
+                                            "file_citation": {
+                                                "file_id": "file-1",
+                                                "quote": "flap dampening thresholds",
+                                            },
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                },
+            }
+        ),
+        "",
+    ]
+)
+
+
+@respx.mock
+def test_chat_streams_deltas_citations_and_done(client):
+    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+    response = client.post("/api/chat", json={"message": "BGP flap recovery?"})
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+
+    assert events[0]["type"] == "session"
+    assert events[0]["session_id"]
+    deltas = [e for e in events if e["type"] == "delta"]
+    assert "".join(d["text"] for d in deltas) == "Check the BGP flap runbook."
+    citations = [e for e in events if e["type"] == "citations"]
+    assert citations[0]["citations"][0]["file_id"] == "file-1"
+    done = events[-1]
+    assert done["type"] == "done"
+    assert done["model"] == "test-model"
+    assert done["deps"] == {"status": "ok"}
+
+
+@respx.mock
+def test_chat_returns_session_history_on_followup(client):
+    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+    first = client.post("/api/chat", json={"message": "first question"})
+    session_id = parse_sse(first.text)[0]["session_id"]
+
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+    client.post("/api/chat", json={"message": "second question", "session_id": session_id})
+
+    sent_body = json.loads(route.calls.last.request.content)
+    roles = [m["role"] for m in sent_body["input"]]
+    assert roles == ["system", "user", "assistant", "user"]
+
+
+def test_chat_degrades_when_ogx_unreachable(client):
+    # No respx route: httpx attempts a real connection to the unresolvable
+    # test host and fails, exercising the transport-error degradation path.
+    response = client.post("/api/chat", json={"message": "anything"})
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+
+    done = events[-1]
+    assert done["type"] == "done"
+    assert done["model"] is None
+    assert done["deps"]["status"] == "degraded"
+    assert "ogx" in done["deps"]["unavailable"]
+    assert "unavailable" in parse_sse(response.text)[1]["text"]
+
+
+@respx.mock
+def test_chat_degrades_when_model_unconfigured(client):
+    import noka_bff
+    from fastapi.testclient import TestClient
+
+    app = noka_bff.create_app()
+    app.state.settings.ogx_model = ""
+    with TestClient(app) as unconfigured_client:
+        respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+        response = unconfigured_client.post("/api/chat", json={"message": "hi"})
+        events = parse_sse(response.text)
+        assert events[-1]["deps"] == {"status": "degraded", "unavailable": ["model"]}
+
+
+@respx.mock
+def test_chat_degrades_when_ogx_streams_error_event(client):
+    # OGX reports request-level failures (unknown model) as error events
+    # inside an HTTP-200 SSE stream — the fallback reply must engage
+    # instead of an empty answer.
+    body = "\n".join(
+        [
+            'data: {"type": "response.created"}',
+            'data: {"type": "error", "code": "404", "message": "Model \'x\' not found."}',
+            "",
+        ]
+    )
+    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=body))
+    response = client.post("/api/chat", json={"message": "anything"})
+
+    events = parse_sse(response.text)
+    done = events[-1]
+    assert done["type"] == "done"
+    assert done["model"] is None
+    assert done["deps"]["status"] == "degraded"
+    assert "ogx" in done["deps"]["unavailable"]
+    assert "unavailable" in events[1]["text"]
