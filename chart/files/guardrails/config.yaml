@@ -1,0 +1,21 @@
+# NeMo Guardrails configuration for the NOKA live chat flow.
+#
+# The rails are deliberately LLM-free (pattern actions only, see
+# actions.py): checks are deterministic, fast (<100ms), and need no model
+# access. The main model entry is a defensive placeholder for future
+# LLM-backed rails — these flows never call it, and the server starts and
+# checks correctly with OPENAI_API_KEY unset; deployments set it to a
+# placeholder value anyway.
+#
+# OGX forwards BOTH user prompts and model output through the same
+# moderation call, so the input rails below act as input and output
+# filters: they run on whatever text OGX submits for checking.
+models:
+  - type: main
+    engine: openai
+    model: gpt-oss-20b
+rails:
+  input:
+    flows:
+      - detect_sensitive_data
+      - check_network_operations_topic

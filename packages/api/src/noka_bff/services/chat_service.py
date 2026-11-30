@@ -13,6 +13,7 @@ EVENT_DONE = "done"
 DEP_MODEL = "model"
 DEP_OGX = "ogx"
 DEP_VECTOR_STORE = "vector-store"
+DEP_GUARDRAILS = "guardrails"
 
 FALLBACK_REPLY = (
     "The knowledge assistant model backend is currently unavailable. "
@@ -31,10 +32,11 @@ def build_deps(checks: dict[str, bool]) -> dict:
 class ChatService:
     """Streams chat events for one request, managing history and degradation."""
 
-    def __init__(self, settings, sessions, ogx) -> None:
+    def __init__(self, settings, sessions, ogx, guardrails) -> None:
         self._settings = settings
         self._sessions = sessions
         self._ogx = ogx
+        self._guardrails = guardrails
 
     async def stream_chat_events(self, message: str, session_id: str | None) -> AsyncIterator[dict]:
         session_id = session_id or self._sessions.create()
@@ -45,6 +47,17 @@ class ChatService:
             DEP_MODEL: bool(self._settings.ogx_model),
             DEP_VECTOR_STORE: await self._ogx.vector_store_ready(),
         }
+        if self._settings.guardrails_enabled and not await self._guardrails.healthy():
+            # Fail closed in the BFF: the pinned OGX (ogx-ai v1.0.2) fails
+            # OPEN on moderation-endpoint errors, so a guardrails outage
+            # would otherwise stream unmoderated content with every probe
+            # green. Refuse chat while the guardrails canary check fails
+            # (healthy() runs a benign check through /v1/checks, so a
+            # broken rails config fails the gate too, not just an outage).
+            checks[DEP_GUARDRAILS] = False
+            for event in self._fallback(checks):
+                yield event
+            return
         if not checks[DEP_MODEL]:
             for event in self._fallback(checks):
                 yield event

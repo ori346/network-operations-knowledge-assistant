@@ -1,0 +1,71 @@
+{{- if .Values.guardrails.enabled }}
+# NeMo Guardrails chat moderation (APPENG-7101). The TrustyAI operator
+# deploys the guardrails server from the NemoGuardrails CR below, using
+# the Colang rails in the guardrails-config ConfigMap (chart/files/
+# guardrails/*). The BFF translates OGX's OpenAI-shaped moderation calls
+# to the guardrails /v1/checks API (see packages/api routes/moderations.py).
+#
+# PREREQUISITE (requires cluster approval, do not apply silently): a
+# TrustyAI operator build that ships the NemoGuardrails CR type (landed on
+# operator main after v1.38.0; not yet in any tagged operator release) and
+# `trustyai: Managed` on the DataScienceCluster. The Kind CI cluster has
+# no TrustyAI and keeps guardrails disabled via chart/values-ci.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: guardrails-config
+  labels:
+    app.kubernetes.io/name: guardrails-config
+    app.kubernetes.io/part-of: {{ .Chart.Name }}
+data:
+  config.yaml: |
+{{ .Files.Get "files/guardrails/config.yaml" | indent 4 }}
+  rails.co: |
+{{ .Files.Get "files/guardrails/rails.co" | indent 4 }}
+  actions.py: |
+{{ .Files.Get "files/guardrails/actions.py" | indent 4 }}
+---
+apiVersion: trustyai.opendatahub.io/v1alpha1
+kind: NemoGuardrails
+metadata:
+  name: {{ .Values.guardrails.name }}
+  annotations:
+    # Cluster-internal calls only (OGX -> BFF -> guardrails): disable the
+    # operator's auth sidecars (kube-rbac-proxy), so the BFF can reach
+    # the check API directly on port 8000.
+    security.opendatahub.io/enable-auth: "false"
+spec:
+  nemoConfigs:
+    # The nemoConfigs name is the guardrails config id the BFF requests.
+    - name: {{ .Values.guardrails.configId }}
+      configMaps:
+        - guardrails-config
+  env:
+    # Defensive placeholder for the config's main model entry (future
+    # LLM-backed rails); the pattern-only rails never call it and the
+    # server runs fine with it unset.
+    - name: OPENAI_API_KEY
+      value: not-used
+---
+# Fixed-name Service in front of the operator-managed deployment. The
+# BFF's moderation adapter targets this Helm-controlled name, decoupled
+# from the operator's own Service (named after the CR) so renaming the CR
+# never touches the BFF config; the pod selector mirrors the pattern used
+# by other RHOAI quickstarts deploying NemoGuardrails.
+apiVersion: v1
+kind: Service
+metadata:
+  name: guardrails
+  labels:
+    app.kubernetes.io/name: guardrails
+    app.kubernetes.io/part-of: {{ .Chart.Name }}
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8000
+      targetPort: 8000
+      protocol: TCP
+      name: http
+  selector:
+    app: {{ .Values.guardrails.name }}
+{{- end }}

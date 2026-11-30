@@ -1,0 +1,17 @@
+# NeMo Guardrails server for the local compose stack (CPU path parity
+# with the TrustyAI-operated NemoGuardrails deployment in the chart).
+# Serves the same rails config the chart ships in the guardrails-config
+# ConfigMap (chart/files/guardrails), mounted as the "noka" config id.
+FROM python:3.12-slim
+
+# Pinned: the relied-on surface is version-gated (/healthz from v0.24.0,
+# /v1/checks and config_ids mode from ~v0.23.0) — an unpinned install
+# resolving older silently breaks the compose healthcheck and parity with
+# the chart deployment. The [server] extra is required by
+# `nemoguardrails server` (uvicorn/fastapi are not in the base install).
+RUN pip install --no-cache-dir "nemoguardrails[server]==0.25.0"
+
+COPY chart/files/guardrails/ /config/noka/
+
+EXPOSE 8000
+CMD ["nemoguardrails", "server", "--config", "/config", "--port", "8000"]
