@@ -1,0 +1,243 @@
+"""Read eval results from the RHOAI platform MLflow (EvalHub-backed).
+
+RHOAI Evaluation Hub runs the eval legs as in-cluster jobs and logs their
+scores as MLflow runs, so the promotion gate can consume platform results
+instead of CI-artifact JSON files. This module is the read side of that
+seam: given an experiment name, fetch the metrics of its latest finished
+run.
+
+Speaks the same platform-MLflow protocol as the bootstrap registry client
+(``bootstrap.mlflow_registry``): ``Authorization: Bearer <SA JWT>`` (from
+``MLFLOW_TRACKING_TOKEN``, falling back to the service-account token file),
+``X-MLFLOW-WORKSPACE: <namespace>`` on every request, the ``/mlflow``
+static prefix on the tracking URL, and a per-connection CA from
+``MLFLOW_CA_FILE`` (never ``SSL_CERT_FILE``, which would poison every
+other TLS client in the process).
+
+Split from the gate CLI so the MLflow protocol is testable without any
+server: ``transport`` accepts an ``httpx.MockTransport``.
+"""
+
+import os
+import ssl
+from pathlib import Path
+
+import httpx
+
+from evals.composite import LM_EVAL_ACC_KEYS, RAGAS_METRICS
+
+SA_TOKEN_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
+MLFLOW_STATIC_PREFIX = "/mlflow"
+EXPERIMENT_BY_NAME = "/api/2.0/mlflow/experiments/get-by-name"
+RUNS_SEARCH = "/api/2.0/mlflow/runs/search"
+REQUEST_TIMEOUT_SECONDS = 30.0
+MAX_RUNS_PER_SEARCH = 25
+FINISHED_RUN_FILTER = "attributes.status = 'FINISHED'"
+
+
+class MlflowResultsError(Exception):
+    """MLflow results request failed (missing experiment/run, non-2xx, transport)."""
+
+
+class MlflowEvalsClient:
+    """Minimal synchronous client for the tracking endpoints the gate needs."""
+
+    def __init__(
+        self,
+        base_url: str,
+        workspace: str,
+        token: str | None = None,
+        ca_file: str | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        if not self._base_url.endswith(MLFLOW_STATIC_PREFIX):
+            self._base_url += MLFLOW_STATIC_PREFIX
+        self._workspace = workspace
+        self._token = token or _load_token()
+        self._client = httpx.Client(
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            transport=transport,
+            verify=_ssl_context(ca_file),
+        )
+
+    def close(self) -> None:
+        """Close the underlying HTTP client (also a context manager)."""
+        self._client.close()
+
+    def __enter__(self) -> "MlflowEvalsClient":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def latest_run_metrics(self, experiment_name: str) -> dict[str, float]:
+        """Metrics of the most recent FINISHED run in ``experiment_name``.
+
+        EvalHub creates a fresh run per evaluation; the search asks the
+        server for FINISHED runs only, ordered by start time (descending),
+        so a crashed latest attempt does not shadow the last good result
+        and the result window cannot be filled with non-finished runs.
+        """
+        experiment_id = self._experiment_id(experiment_name)
+        response = self._request(
+            "POST",
+            RUNS_SEARCH,
+            json_body={
+                "experiment_ids": [experiment_id],
+                "max_results": MAX_RUNS_PER_SEARCH,
+                "filter": FINISHED_RUN_FILTER,
+                "order_by": ["attributes.start_time DESC"],
+            },
+        )
+        for run in response.get("runs", []):
+            if run.get("info", {}).get("status") == "FINISHED":
+                return _metrics_by_name(run)
+        raise MlflowResultsError(f"no finished run in experiment {experiment_name!r}")
+
+    def _experiment_id(self, experiment_name: str) -> str:
+        # experiments/get-by-name is a GET-only route in MLflow's service
+        # registration; POSTing it fails with HTTP 405 on a real server.
+        response = self._request(
+            "GET", EXPERIMENT_BY_NAME, params={"experiment_name": experiment_name}
+        )
+        experiment = response.get("experiment") or {}
+        experiment_id = experiment.get("experiment_id")
+        if not experiment_id:
+            raise MlflowResultsError(f"MLflow experiment not found: {experiment_name!r}")
+        return experiment_id
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict | None = None,
+        params: dict | None = None,
+    ) -> dict:
+        request = httpx.Request(method, f"{self._base_url}{path}", json=json_body, params=params)
+        request.headers["Authorization"] = f"Bearer {self._token}"
+        request.headers["X-MLFLOW-WORKSPACE"] = self._workspace
+        try:
+            response = self._client.send(request)
+        except httpx.TransportError as error:
+            raise MlflowResultsError(f"MLflow {path} request failed: {error}") from error
+        if response.status_code != 200:
+            raise MlflowResultsError(
+                f"MLflow {path} failed: HTTP {response.status_code} {response.text}"
+            )
+        try:
+            return response.json()
+        except ValueError as error:
+            raise MlflowResultsError(f"MLflow {path} returned a non-JSON body") from error
+
+    @classmethod
+    def from_env(cls, transport: httpx.BaseTransport | None = None) -> "MlflowEvalsClient":
+        """Client from MLFLOW_TRACKING_URI / MLFLOW_WORKSPACE (both required)."""
+        tracking_uri = os.environ.get("MLFLOW_TRACKING_URI", "")
+        workspace = os.environ.get("MLFLOW_WORKSPACE", "")
+        if not (tracking_uri and workspace):
+            raise MlflowResultsError(
+                "MLFLOW_TRACKING_URI and MLFLOW_WORKSPACE are both required "
+                "to read eval results from MLflow"
+            )
+        if not _load_token():
+            raise MlflowResultsError(
+                "a token is required to read eval results from MLflow: set "
+                "MLFLOW_TRACKING_TOKEN or run where the service-account token "
+                "file is mounted"
+            )
+        return cls(
+            tracking_uri,
+            workspace,
+            ca_file=os.environ.get("MLFLOW_CA_FILE") or None,
+            transport=transport,
+        )
+
+
+def _metrics_by_name(run: dict) -> dict[str, float]:
+    """Flatten a run's metrics into a name→value dict.
+
+    MLflow's ``runs/search`` REST response returns ``data.metrics`` as a
+    list of ``{key, value, …}`` Metric objects (``service.proto``: ``repeated
+    Metric metrics``); a plain dict is tolerated as an alternate shape.
+    """
+    metrics = run.get("data", {}).get("metrics", [])
+    try:
+        if isinstance(metrics, dict):
+            return {key: float(value) for key, value in metrics.items()}
+        return {metric["key"]: float(metric["value"]) for metric in metrics}
+    except (KeyError, TypeError, ValueError) as error:
+        raise MlflowResultsError(f"malformed metric entry in MLflow run: {error!r}") from error
+
+
+def gate_inputs_from_metrics(metrics: dict[str, float]) -> tuple[float, dict[str, float]]:
+    """Split a flat MLflow metric dict into composite-gate inputs.
+
+    Metric names may carry a task/provider prefix (EvalHub jobs log
+    ``<prefix>/<metric>``, e.g. ``telecom_qa/acc`` or ``ragas/faithfulness``);
+    the bare name after the last ``/`` is what is matched (an unprefixed
+    name is its own bare name). MCQ accuracy keeps the file-mode loader's
+    semantics:
+    each task (prefix) contributes one accuracy — lm-eval key precedence
+    (``acc,none`` then ``acc``) applies per task — and the per-task values
+    are averaged, so a run mixing both key families counts every task.
+    RAGAS metrics with the same bare name from several sources must agree.
+    """
+    accuracy = _mcq_accuracy(metrics)
+    ragas_scores = _ragas_scores(metrics)
+    return accuracy, ragas_scores
+
+
+def _mcq_accuracy(metrics: dict[str, float]) -> float:
+    """Mean MCQ accuracy across tasks, one accuracy per task."""
+    per_task: dict[str, tuple[int, float]] = {}
+    for name, value in metrics.items():
+        task, _, key = name.rpartition("/")
+        if key not in LM_EVAL_ACC_KEYS:
+            continue
+        rank = LM_EVAL_ACC_KEYS.index(key)
+        current = per_task.get(task)
+        if current is None or rank < current[0]:
+            per_task[task] = (rank, value)
+    if not per_task:
+        raise MlflowResultsError(
+            f"metrics contain no MCQ accuracy (looked for {LM_EVAL_ACC_KEYS}): {sorted(metrics)}"
+        )
+    return sum(value for _, value in per_task.values()) / len(per_task)
+
+
+def _ragas_scores(metrics: dict[str, float]) -> dict[str, float]:
+    """RAGAS scores by bare metric name; conflicting duplicates are an error."""
+    scores: dict[str, float] = {}
+    for name, value in metrics.items():
+        bare_name = name.rpartition("/")[2]
+        if bare_name not in RAGAS_METRICS:
+            continue
+        if bare_name in scores and scores[bare_name] != value:
+            raise MlflowResultsError(
+                f"conflicting values for RAGAS metric {bare_name!r}: "
+                f"{scores[bare_name]} and {value} (from {name!r})"
+            )
+        scores[bare_name] = value
+    if not scores:
+        raise MlflowResultsError(
+            f"metrics contain no RAGAS scores (looked for {RAGAS_METRICS}): {sorted(metrics)}"
+        )
+    return scores
+
+
+def _load_token() -> str:
+    token = os.environ.get("MLFLOW_TRACKING_TOKEN", "")
+    if token:
+        return token
+    if SA_TOKEN_FILE.is_file():
+        return SA_TOKEN_FILE.read_text().strip()
+    return ""
+
+
+def _ssl_context(ca_file: str | None) -> ssl.SSLContext | str | bool:
+    """Verification setting for httpx: a CA-specific context, or default."""
+    if not ca_file:
+        return True
+    return ssl.create_default_context(cafile=ca_file)
