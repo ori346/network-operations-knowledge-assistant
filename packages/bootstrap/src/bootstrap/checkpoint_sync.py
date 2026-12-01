@@ -7,6 +7,12 @@ passed, and every MLflow version it creates carries the lineage metadata
 step-5 checks demand: base model, training algorithm, training data,
 training samples, evaluation score.
 
+It is also the incremental-training seam (GAP-05): re-training on new
+corpus documents starts from the previous promoted checkpoint, not the
+base model. ``resolve_training_base`` finds that checkpoint in S4 and
+``CheckpointLineage.parent_checkpoint`` records the chain so every MLflow
+version states which checkpoint it was trained from.
+
 The checkpoint producer (in-cluster OSFT TrainJob, GAP-12) and the
 in-cluster gate run (GAP-11/14) remain separate work; this module is the
 library those deferred pieces will invoke.
@@ -38,6 +44,9 @@ class CheckpointLineage:
     training_algorithm: str = DEFAULT_TRAINING_ALGORITHM
     training_data: str = ""
     training_samples: int = 0
+    # S3 URL of the checkpoint this run resumed from (GAP-05 incremental
+    # chain); empty means the run trained from the base model directly.
+    parent_checkpoint: str = ""
 
     def to_tags(self, evaluation_score: float) -> dict[str, str]:
         """Lineage as string tags, with the gate's composite score attached."""
@@ -46,8 +55,22 @@ class CheckpointLineage:
             "training_algorithm": self.training_algorithm,
             "training_data": self.training_data,
             "training_samples": str(self.training_samples),
+            "parent_checkpoint": self.parent_checkpoint,
             "evaluation_score": f"{evaluation_score:.4f}",
         }
+
+
+@dataclass(frozen=True)
+class TrainingBase:
+    """Starting point of the next OSFT run (GAP-05 incremental refresh).
+
+    ``source`` is the S3 URL of the previous promoted checkpoint when one
+    exists, or the bare base-model id when the chain is empty — the value
+    a training job passes wherever it takes its starting weights.
+    """
+
+    source: str
+    incremental: bool
 
 
 def checkpoint_s3_prefix(base_model: str, checkpoint_name: str) -> str:
@@ -92,6 +115,14 @@ def sync_checkpoint(
     so a retry after a failed registration (or a first run with MLflow
     env unset) does not silently leave the checkpoint unregistered.
     Returns ``{s3_url: checkpoint_dir}``.
+
+    ``checkpoint_name`` defaults to
+    the staged directory's name, so retrying the same promotion (same
+    directory) is idempotent: the completion marker is found, the upload
+    is skipped, and only registration is re-attempted. Stage each
+    training run from its own directory (or pass an explicit per-run
+    ``checkpoint_name``) so a new run is never mistaken for a re-staging
+    of the previous one and silently skipped.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -102,8 +133,8 @@ def sync_checkpoint(
     if not checkpoint_dir.is_dir() or not any(checkpoint_dir.rglob("*")):
         raise ModelSyncError(f"checkpoint directory is missing or empty: {checkpoint_dir}")
 
-    prefix = checkpoint_s3_prefix(lineage.base_model, checkpoint_name)
     ensure_bucket(client, settings.bucket)
+    prefix = checkpoint_s3_prefix(lineage.base_model, checkpoint_name)
     s3_url = f"s3://{settings.bucket}/{prefix}"
 
     if _staged(client, settings.bucket, prefix):
@@ -117,10 +148,35 @@ def sync_checkpoint(
     return {s3_url: str(checkpoint_dir)}
 
 
+def _list_keys(client, bucket: str, prefix: str) -> list[str]:
+    """Every object key under ``prefix``, following S3 pagination.
+
+    A single ``list_objects_v2`` call returns at most 1000 keys, and the
+    ``models/{base_model}/osft/`` prefix holds every file of every
+    promoted checkpoint — a truncated listing would silently drop the
+    newest checkpoints, and with them the incremental-training base. A
+    truncated response without a continuation token is an error, never a
+    partial answer.
+    """
+    keys: list[str] = []
+    request: dict = {"Bucket": bucket, "Prefix": prefix}
+    while True:
+        page = client.list_objects_v2(**request)
+        keys.extend(entry["Key"] for entry in page.get("Contents", []))
+        if not page.get("IsTruncated"):
+            return keys
+        token = page.get("NextContinuationToken")
+        if not token:
+            raise ModelSyncError(
+                f"S4 listing of s3://{bucket}/{prefix} is truncated but sent no continuation token"
+            )
+        request["ContinuationToken"] = token
+
+
 def _staged(client, bucket: str, prefix: str) -> bool:
     """True when S4 already holds a complete copy of the checkpoint."""
-    listed = client.list_objects_v2(Bucket=bucket, Prefix=prefix).get("Contents", [])
-    return f"{prefix}/{COMPLETE_MARKER}" in {entry["Key"] for entry in listed}
+    keys = _list_keys(client, bucket, prefix)
+    return f"{prefix}/{COMPLETE_MARKER}" in set(keys)
 
 
 def _register_mlflow(lineage: CheckpointLineage, source: str, evaluation_score: float) -> None:
@@ -149,4 +205,54 @@ def _register_mlflow(lineage: CheckpointLineage, source: str, evaluation_score: 
     version = register_model_version(name=name, source=source, tags=tags)
     logger.info(
         "registered MLflow model %s version %s -> %s (lineage %s)", name, version, source, tags
+    )
+
+
+def promoted_checkpoints(
+    base_model: str, settings: S4Settings | None = None, client=None
+) -> list[str]:
+    """Names of the promoted (complete) OSFT checkpoints of ``base_model``.
+
+    Promoted means staged by ``sync_checkpoint``: the completion marker is
+    present, so the checkpoint passed the eval gate. Names are returned
+    oldest-first; per-run names that start with a UTC stamp
+    (``osft-YYYYMMDD-HHMMSS``, as the notebook instructs) sort
+    chronologically by construction.
+    """
+    settings = settings or S4Settings.from_env()
+    client = client or s4_client(settings)
+    parent_prefix = checkpoint_s3_prefix(base_model, "")
+    keys = _list_keys(client, settings.bucket, parent_prefix)
+    key_set = set(keys)
+    names = {key[len(parent_prefix) :].split("/")[0] for key in keys}
+    return sorted(name for name in names if f"{parent_prefix}{name}/{COMPLETE_MARKER}" in key_set)
+
+
+def latest_promoted_checkpoint(
+    base_model: str, settings: S4Settings | None = None, client=None
+) -> str | None:
+    """Name of the newest promoted OSFT checkpoint, or None when the chain is empty."""
+    checkpoints = promoted_checkpoints(base_model, settings=settings, client=client)
+    return checkpoints[-1] if checkpoints else None
+
+
+def resolve_training_base(
+    base_model: str, settings: S4Settings | None = None, client=None
+) -> TrainingBase:
+    """Where the next OSFT run on new corpus documents starts from (GAP-05).
+
+    Reuses the previous promoted checkpoint when the chain is non-empty
+    (incremental refresh), and falls back to the bare base-model id for
+    the first run. Pass ``TrainingBase.source`` wherever the training job
+    takes its starting weights, and mirror it into
+    ``CheckpointLineage.parent_checkpoint`` at promotion time.
+    """
+    settings = settings or S4Settings.from_env()
+    client = client or s4_client(settings)
+    latest = latest_promoted_checkpoint(base_model, settings=settings, client=client)
+    if latest is None:
+        return TrainingBase(source=base_model, incremental=False)
+    return TrainingBase(
+        source=f"s3://{settings.bucket}/{checkpoint_s3_prefix(base_model, latest)}",
+        incremental=True,
     )

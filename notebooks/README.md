@@ -25,3 +25,14 @@ fine-tuned model  ──►  model registry  ──►  promoted after evals-gat
 The promotion gate lives in `packages/evals` — the fine-tuned model must score
 ≥ 0.70 composite (0.5 × telecom MCQ accuracy + 0.5 × RAGAS mean) before it
 replaces the served model.
+
+**Continuous refresh** (re-runs on new corpus documents) is incremental: the
+OSFT notebook resolves the previous promoted checkpoint
+(`bootstrap.checkpoint_sync.resolve_training_base`) and passes it to the
+trainer as `--resume-from-checkpoint` (not yet honored by any trainer image —
+APPENG-7098 tracks the real trainer; staging the checkpoint is manual until
+then), and records the chain in the registry
+(`CheckpointLineage.parent_checkpoint`). A promoted new version reaches the
+GPU serving layer through the canary ramp in `bootstrap.canary`
+(`canaryTrafficPercent` 10 → 25 → 50 → 100) instead of a hard cutover — see
+that module's docstring for the KServe deployment-mode prerequisite.
