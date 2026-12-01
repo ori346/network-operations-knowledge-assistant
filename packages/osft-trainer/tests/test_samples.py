@@ -1,0 +1,111 @@
+"""Training-data parsing: every accepted row shape and the failure modes."""
+
+import json
+
+import pytest
+from noka_osft.samples import ChatSample, parse_samples, sample_from_row
+
+
+def jsonl(*rows) -> str:
+    return "\n".join(json.dumps(row) for row in rows) + "\n"
+
+
+def test_instruction_response_pairs():
+    sample = sample_from_row({"instruction": "Triage SITE_DOWN", "response": "Check the site."})
+    assert sample == ChatSample(user="Triage SITE_DOWN", assistant="Check the site.")
+
+
+def test_question_answer_pairs():
+    sample = sample_from_row({"question": "Q?", "answer": "A."})
+    assert sample.user == "Q?"
+    assert sample.assistant == "A."
+
+
+def test_knowledge_infusion_document_rows():
+    # The sdg_output.jsonl shape the SDG notebook writes (GAP-11 in-cluster
+    # SDG still deferred): document + generated response.
+    sample = sample_from_row({"document": "Runbook text", "response": "Summary of it"})
+    assert sample.user == "Runbook text"
+    assert sample.assistant == "Summary of it"
+
+
+def test_messages_rows_keep_system_prompt():
+    row = {
+        "messages": [
+            {"role": "system", "content": "You are a NOC assistant."},
+            {"role": "user", "content": "Q?"},
+            {"role": "assistant", "content": "A."},
+        ]
+    }
+    sample = sample_from_row(row)
+    assert sample.system == "You are a NOC assistant."
+    assert sample.user == "Q?"
+    assert sample.assistant == "A."
+
+
+def test_messages_without_system_get_none():
+    row = {"messages": [{"role": "user", "content": "Q?"}, {"role": "assistant", "content": "A."}]}
+    assert sample_from_row(row).system is None
+
+
+def test_empty_fields_do_not_match():
+    with pytest.raises(Exception, match="no known schema"):
+        sample_from_row({"instruction": "only user side"})
+
+
+def test_unknown_row_shape_is_rejected():
+    with pytest.raises(Exception, match="no known schema"):
+        sample_from_row({"foo": "bar"})
+
+
+def test_parse_samples_skips_blank_lines():
+    text = jsonl({"instruction": "u1", "response": "a1"}) + "\n   \n"
+    assert len(parse_samples(text.splitlines())) == 1
+
+
+def test_parse_samples_empty_input_is_an_error():
+    with pytest.raises(Exception, match="no training samples"):
+        parse_samples(["", "  "])
+
+
+def test_parse_samples_invalid_json_reports_line_number():
+    with pytest.raises(Exception, match="line 2"):
+        parse_samples([json.dumps({"instruction": "u", "response": "a"}), "{not json"])
+
+
+def test_parse_samples_bad_row_reports_line_number():
+    with pytest.raises(Exception, match="line 1"):
+        parse_samples(["{}"])
+
+
+def test_messages_with_empty_user_content_is_rejected():
+    # An empty turn trains nothing and would silently shrink the dataset:
+    # the row must be rejected, not parsed with a "" side.
+    row = {
+        "messages": [
+            {"role": "user", "content": ""},
+            {"role": "assistant", "content": "A."},
+        ]
+    }
+    with pytest.raises(Exception, match="empty user or assistant"):
+        sample_from_row(row)
+
+
+def test_messages_with_empty_assistant_content_is_rejected():
+    row = {
+        "messages": [
+            {"role": "user", "content": "Q?"},
+            {"role": "assistant", "content": ""},
+        ]
+    }
+    with pytest.raises(Exception, match="empty user or assistant"):
+        sample_from_row(row)
+
+
+def test_chat_sample_rejects_empty_content():
+    # The invariant lives on the dataclass so every construction site is
+    # covered, not just the JSONL parser.
+    with pytest.raises(ValueError, match="user content"):
+        ChatSample(user="", assistant="A.")
+    with pytest.raises(ValueError, match="assistant content"):
+        ChatSample(user="Q?", assistant="")
