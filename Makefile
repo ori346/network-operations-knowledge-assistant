@@ -46,6 +46,11 @@ MODEL_NAME ?= $(basename $(notdir $(MODEL_URL)))
 # deploy loudly).
 HELM_SET ?=
 CREATE_NAMESPACE ?= --create-namespace
+# Helm waits synchronously on post-install hooks; 30m covers the CPU/GPU
+# paths' bootstrap/seed jobs. The SDG path's hook budget is 4h+, so
+# deploy-sdg passes SDG_HELM_TIMEOUT instead.
+HELM_TIMEOUT ?= 30m
+SDG_HELM_TIMEOUT ?= 4h30m
 
 # -- Chat smoke budget (seconds); keep >= bff.modelTimeoutSeconds so the
 # smoke curl does not cut the stream before the BFF's own model timeout.
@@ -59,7 +64,7 @@ GUARDRAILS_SMOKE_TIMEOUT ?= 30
 PY_PACKAGES := packages/api packages/bootstrap packages/evals
 UI_PACKAGE := noka-ui
 
-.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server clean helm-dep helm-lint helm-template deploy undeploy verify-deploy dev-compose version build-all-images push-all-images push-images build-and-deploy helm-install-test test-short-e2e evals-run
+.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server clean helm-dep helm-lint helm-template deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images push-images build-and-deploy helm-install-test test-short-e2e evals-run
 
 ## setup: install all dependencies (uv for Python, pnpm for the UI)
 setup:
@@ -67,6 +72,13 @@ setup:
 		echo ">> uv sync $$pkg"; \
 		(cd $$pkg && uv sync) || exit 1; \
 	done
+# bootstrap's sdg extra (sdg_hub/openai/datasets) is installed in dev and
+# CI too, not just the image: the SDG tests resolve the real bundled flows
+# against the locked sdg_hub. The earlier flat-file/set_client breakage
+# slipped through precisely because run_flows was only ever exercised via
+# doubles — resolving the real flows is what keeps that from recurring.
+	@echo ">> uv sync packages/bootstrap --extra sdg"
+	@cd packages/bootstrap && uv sync --extra sdg
 	pnpm install
 
 ## lint: ruff (Python) + eslint (UI)
@@ -193,13 +205,15 @@ helm-lint: helm-dep
 	helm lint chart/
 	helm lint chart/ -f chart/values-gpu.yaml
 	helm lint chart/ -f chart/values-dev.yaml
+	helm lint chart/ -f chart/values-gpu.yaml -f chart/values-sdg.yaml
 	helm lint chart/ --set guardrails.enabled=true
 	helm lint chart/ --set pipelines.enabled=true
 	helm lint chart/ --set corpus.gsma.enabled=true
 
-## helm-template: render manifests for all serving paths and the
-## guardrails-, pipelines-, and GSMA-enabled paths (no TrustyAI or DSPO
-## needed to render, only to deploy), and verify the OGX rollout checksum
+## helm-template: render manifests for all serving paths, the
+## sdg-enabled path, and the guardrails-, pipelines-, and GSMA-enabled
+## paths (no TrustyAI or DSPO needed to render, only to deploy), and
+## verify the OGX rollout checksum
 ## mechanism (APPENG-7108) through the same script `make deploy` uses: the
 ## ogx-run-config checksum must change with the config content and
 ## render as a pod annotation on the ogx-ai Deployment.
@@ -207,6 +221,7 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml -f chart/values-sdg.yaml > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set corpus.gsma.enabled=true > /dev/null
@@ -221,7 +236,7 @@ helm-template: helm-dep
 		--set-string "ogx-ai.podAnnotations.noka\.io/ogx-run-config-checksum=$$SHA_ON" \
 		| grep -q "noka.io/ogx-run-config-checksum: $$SHA_ON" \
 		|| { echo "helm-template FAILED: ogx-run-config checksum annotation missing from the ogx-ai Deployment"; exit 1; }; \
-	echo "chart renders cleanly (cpu + gpu + cpu-dev + guardrails + pipelines + gsma)"; \
+	echo "chart renders cleanly (cpu + gpu + cpu-dev + sdg + guardrails + pipelines + gsma)"; \
 	echo "ogx-run-config checksum verified (changes with config content, renders as ogx-ai pod annotation)"
 
 ## deploy: install/upgrade the release (helm-only cluster entry point).
@@ -232,6 +247,8 @@ helm-template: helm-dep
 ## run-config change (e.g. flipping guardrails.enabled) would leave stale
 ## OGX pods serving the old config. A failed checksum render is fatal —
 ## it must never be mistaken for "ogx-ai disabled".
+## HELM_TIMEOUT must cover every hook the release waits on; the SDG job
+## (deploy-sdg) is the one path whose hook budget exceeds the default.
 deploy: helm-dep
 	@set -e; \
 	OGX_SHA="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) $(HELM_VALUE_FLAGS))"; \
@@ -243,10 +260,24 @@ deploy: helm-dep
 	fi; \
 	helm upgrade --install $(HELM_RELEASE) chart/ \
 		--namespace $(NAMESPACE) $(CREATE_NAMESPACE) \
-		--timeout 30m \
+		--timeout $(HELM_TIMEOUT) \
 		$(HELM_VALUE_FLAGS) \
 		$$OGX_SET
 	@$(MAKE) --no-print-directory deploy-notes
+
+## deploy-sdg: deploy the GPU+SDG path (gpt-oss-120b teacher + SDG Job).
+## Helm waits synchronously on post-install hooks. The SDG job's budget
+## is activeDeadlineSeconds=14400 (4h), and the teacher's weight download
+## happens INSIDE that budget (the job polls the teacher for up to
+## sdg.waitSeconds=3600 before generating), so a healthy run can
+## legitimately take hours. The default 30m timeout would report the
+## release FAILED while the job is still running — and the next same-tag
+## redeploy would then kill the still-running job (before-hook-creation)
+## and restart from zero. This target passes a timeout covering the job's
+## full budget plus margin.
+deploy-sdg:
+	$(MAKE) deploy SERVING_DEVICE=gpu HELM_TIMEOUT=$(SDG_HELM_TIMEOUT) \
+		HELM_SET="$(HELM_SET) -f chart/values-sdg.yaml"
 
 deploy-notes:
 	@echo "Deployed to namespace '$(NAMESPACE)' (device: $(SERVING_DEVICE))."
