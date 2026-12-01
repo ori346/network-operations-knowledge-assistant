@@ -46,19 +46,24 @@ def search_response(runs: list[dict]) -> httpx.Response:
     return httpx.Response(200, json={"runs": runs})
 
 
-def finished_run(metrics: dict[str, float], start_time: int = 1) -> dict:
+def finished_run(
+    metrics: dict[str, float], start_time: int = 1, run_name: str | None = None
+) -> dict:
     """A FINISHED run in the documented ``runs/search`` REST shape.
 
     ``data.metrics`` is a list of ``{key, value, …}`` Metric objects
-    (MLflow ``service.proto``: ``repeated Metric metrics``).
+    (MLflow ``service.proto``: ``repeated Metric metrics``); tags are the
+    same ``{key, value}`` list shape the write side sends.
     """
+    tags = [{"key": "mlflow.runName", "value": run_name}] if run_name else []
     return {
         "info": {"run_id": f"run-{start_time}", "status": "FINISHED", "start_time": start_time},
         "data": {
             "metrics": [
                 {"key": key, "value": value, "timestamp": 0, "step": 0}
                 for key, value in metrics.items()
-            ]
+            ],
+            "tags": tags,
         },
     }
 
@@ -103,6 +108,47 @@ def test_latest_run_metrics_ignores_non_finished_run_despite_filter():
 
     with pytest.raises(MlflowResultsError, match="no finished run"):
         make_client(handler).latest_run_metrics("noka-evals")
+
+
+def test_latest_run_metrics_with_run_name_scores_the_named_run():
+    # The in-cluster eval job gates on the run it just logged (--run-name),
+    # so a newer, differently-named FINISHED run in the experiment (another
+    # operator's job, an EvalHub run) must not be scored instead.
+    runs = [
+        finished_run({"acc": 0.9}, start_time=3, run_name="evals-someone-else"),
+        finished_run({"acc": 0.4}, start_time=2, run_name="evals-20261201095900"),
+        finished_run({"acc": 0.6}, start_time=1),
+    ]
+    metrics = make_client(experiment_handler(runs)).latest_run_metrics(
+        "noka-evals", run_name="evals-20261201095900"
+    )
+    assert metrics == {"acc": pytest.approx(0.4)}
+
+
+def test_latest_run_metrics_with_run_name_requires_named_run():
+    runs = [finished_run({"acc": 0.9}, start_time=2, run_name="evals-someone-else")]
+    with pytest.raises(MlflowResultsError, match="no finished run named 'evals-missing'"):
+        make_client(experiment_handler(runs)).latest_run_metrics(
+            "noka-evals", run_name="evals-missing"
+        )
+
+
+def test_latest_run_metrics_with_run_name_follows_search_pages():
+    # The run-name filter is client-side, so the named run can sit beyond
+    # the first search page (25 runs by default) under newer finished
+    # runs — re-gating an older run by name is a documented use.
+    def paged_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+        body = json.loads(request.content)
+        if "page_token" not in body:
+            newer = [finished_run({"acc": 0.9}, start_time=t) for t in range(100, 50, -1)]
+            return httpx.Response(200, json={"runs": newer, "next_page_token": "page-2"})
+        assert body["page_token"] == "page-2"
+        return search_response([finished_run({"acc": 0.4}, start_time=2, run_name="evals-old")])
+
+    metrics = make_client(paged_handler).latest_run_metrics("noka-evals", run_name="evals-old")
+    assert metrics == {"acc": pytest.approx(0.4)}
 
 
 def test_latest_run_metrics_requires_finished_run():

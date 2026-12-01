@@ -59,12 +59,20 @@ CHAT_SMOKE_TIMEOUT ?= 300
 # -- Guardrails smoke budget (seconds); the checks are pattern-only, so
 # this only bounds a hung port-forward or an unresponsive server.
 GUARDRAILS_SMOKE_TIMEOUT ?= 30
+# -- How long make evals-in-cluster waits for the eval Job to reach a
+# terminal condition (Complete or Failed). Keep above the Job's
+# evals.job.activeDeadlineSeconds so a wedged leg flips the Job to Failed
+# (its deadline fires first) and the wait reports it, not a timeout.
+EVAL_JOB_WAIT ?= 125m
 
 
 PY_PACKAGES := packages/api packages/bootstrap packages/evals packages/osft-trainer
 UI_PACKAGE := noka-ui
+# Application images built/pushed together (the chart references them all;
+# the eval image backs the optional in-cluster eval Job).
+APP_IMAGES := noka-bff noka-ui noka-bootstrap noka-llama-server noka-evals
 
-.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-osft clean helm-dep helm-lint helm-template deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images push-images build-and-deploy helm-install-test test-short-e2e evals-run
+.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals containers-build-osft clean helm-dep helm-lint helm-template deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images push-images build-and-deploy helm-install-test test-short-e2e evals-run evals-in-cluster
 
 ## setup: install all dependencies (uv for Python, pnpm for the UI)
 setup:
@@ -127,7 +135,7 @@ dev:
 	wait
 
 ## containers-build: build all application images
-containers-build: containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server
+containers-build: containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals
 
 ## version: print the release version (chart appVersion; CI image-tag source)
 version:
@@ -140,7 +148,7 @@ build-all-images:
 ## push-all-images: CI contract — push all images at REGISTRY:VERSION
 ## (PUSH_EXTRA_ARGS is set by CI for the TLS-less local Kind registry)
 push-all-images:
-	@for img in noka-bff noka-ui noka-bootstrap noka-llama-server; do \
+	@for img in $(APP_IMAGES); do \
 		echo ">> push $(REGISTRY)/$$img:$(VERSION)"; \
 		$(CONTAINER_TOOL) push $(PUSH_EXTRA_ARGS) $(REGISTRY)/$$img:$(VERSION) || exit 1; \
 	done
@@ -167,9 +175,14 @@ containers-build-llama-server:
 containers-build-osft:
 	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-osft-trainer:$(IMAGE_TAG) -f packages/osft-trainer/Containerfile .
 
+# The eval image builds from the repo root like the bootstrap image: the
+# eval Job's tasks/fixtures are baked in next to the runner venv.
+containers-build-evals:
+	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-evals:$(IMAGE_TAG) -f packages/evals/Containerfile .
+
 ## push-images: push all application images at IMAGE_REGISTRY:IMAGE_TAG
 push-images:
-	@for img in noka-bff noka-ui noka-bootstrap noka-llama-server; do \
+	@for img in $(APP_IMAGES); do \
 		echo ">> push $(IMAGE_REGISTRY)/$$img:$(IMAGE_TAG)"; \
 		$(CONTAINER_TOOL) push $(IMAGE_REGISTRY)/$$img:$(IMAGE_TAG) || exit 1; \
 	done
@@ -208,7 +221,7 @@ helm-dep:
 	helm dependency update chart/
 
 ## helm-lint: lint the chart for all serving paths (plus guardrails,
-## pipelines, and GSMA corpus fetching on)
+## pipelines, GSMA corpus fetching, and the in-cluster eval job on)
 helm-lint: helm-dep
 	helm lint chart/
 	helm lint chart/ -f chart/values-gpu.yaml
@@ -218,14 +231,15 @@ helm-lint: helm-dep
 	helm lint chart/ --set pipelines.enabled=true
 	helm lint chart/ --set corpus.gsma.enabled=true
 	helm lint chart/ --set osft.enabled=true
+	helm lint chart/ --set evals.job.enabled=true --set evals.job.runId=lint
 
 ## helm-template: render manifests for all serving paths, the
-## sdg-enabled path, and the guardrails-, pipelines-, GSMA-, and
-## OSFT-enabled paths (no TrustyAI or DSPO needed to render, only to
-## deploy), and verify the OGX rollout checksum
-## mechanism (APPENG-7108) through the same script `make deploy` uses: the
-## ogx-run-config checksum must change with the config content and
-## render as a pod annotation on the ogx-ai Deployment.
+## sdg-enabled path, and the guardrails-, pipelines-, GSMA-, OSFT-, and
+## eval-job-enabled paths (no TrustyAI or DSPO needed to render, only to
+## deploy), and verify the OGX rollout checksum mechanism (APPENG-7108)
+## through the same script `make deploy` uses: the ogx-run-config
+## checksum must change with the config content and render as a pod
+## annotation on the ogx-ai Deployment.
 helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml > /dev/null
@@ -235,6 +249,15 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set corpus.gsma.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set osft.enabled=true > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
+	# Negative paths: the eval-job template's `fail` guards must reject
+	# an enabled job without a runId, and one without the MLflow it logs
+	# to — a render that silently succeeded would deploy a broken Job.
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true >/dev/null 2>&1; then \
+		echo "helm-template FAILED: evals.job.enabled without evals.job.runId must be rejected"; exit 1; fi
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci --set mlflow.enabled=false >/dev/null 2>&1; then \
+		echo "helm-template FAILED: evals.job.enabled without mlflow.enabled must be rejected"; exit 1; fi
 	@set -e; \
 	SHA_OFF="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE))"; \
 	SHA_ON="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) --set guardrails.enabled=true)"; \
@@ -246,7 +269,7 @@ helm-template: helm-dep
 		--set-string "ogx-ai.podAnnotations.noka\.io/ogx-run-config-checksum=$$SHA_ON" \
 		| grep -q "noka.io/ogx-run-config-checksum: $$SHA_ON" \
 		|| { echo "helm-template FAILED: ogx-run-config checksum annotation missing from the ogx-ai Deployment"; exit 1; }; \
-	echo "chart renders cleanly (cpu + gpu + cpu-dev + sdg + guardrails + pipelines + gsma + osft)"; \
+	echo "chart renders cleanly (cpu + gpu + cpu-dev + sdg + guardrails + pipelines + gsma + osft + evals)"; \
 	echo "ogx-run-config checksum verified (changes with config content, renders as ogx-ai pod annotation)"
 
 ## deploy: install/upgrade the release (helm-only cluster entry point).
@@ -374,6 +397,17 @@ test-short-e2e:
 ## Requires an oc login to the target cluster.
 evals-run:
 	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) bash scripts/ci/run-nightly-evals.sh
+
+## evals-in-cluster: run the eval legs as an in-cluster Job (APPENG-7099)
+## against in-cluster endpoints — no port-forward. The Job logs its gating
+## metrics to the platform MLflow and runs the promotion gate itself, so
+## its completion status is the gate verdict. Requires the noka-evals
+## image to be built and pushed (make containers-build-evals push-images)
+## and the release deployed (make deploy). Requires an oc login. The wait
+## logic lives in a bash script (Makefile recipes run under /bin/sh; the
+## poll loop's transient-error handling needs bash).
+evals-in-cluster: helm-dep
+	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) EVAL_JOB_WAIT=$(EVAL_JOB_WAIT) bash scripts/ci/run-evals-in-cluster.sh
 
 ## dev-compose: full local stack via podman-compose (CPU path)
 dev-compose:

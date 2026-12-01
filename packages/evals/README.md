@@ -137,13 +137,43 @@ evals-gate --experiment noka-evals --output eval-results/gate-report.json
 ```
 
 `--experiment` reads the metrics of the latest `FINISHED` run (a crashed
-latest attempt does not shadow the last good result). Metric names may
+latest attempt does not shadow the last good result); `--run-name` pins
+the read to the run tagged with that name instead — the in-cluster eval
+Job passes the runId it just logged, so a concurrent run in the
+experiment is never scored. Metric names may
 carry a task/provider prefix (`telecom_qa/acc`, `ragas/faithfulness`); the
 bare name after the last `/` is matched against the lm-eval accuracy keys
 (`acc,none`, `acc` — averaged across tasks) and the RAGAS metric names.
 Auth is the platform-MLflow kubernetes-auth protocol (SA JWT bearer +
 `X-MLFLOW-WORKSPACE`, optional `MLFLOW_CA_FILE`), mirroring the bootstrap
 registry client. See `src/evals/mlflow_results.py`.
+
+### In-cluster mode (APPENG-7099)
+
+The eval legs can also run **inside the cluster** as a Job against
+in-cluster endpoints (the model-server Service and the BFF Service — no
+CI port-forward). The Job first waits for the model server's `/health`
+(bounded, so a cold `make deploy` → `make evals-in-cluster` flow does not
+fail the legs against a still-loading server), then runs the tuned MCQ
+leg + the RAGAS leg, logs
+the gating metrics as one finished MLflow run via `evals-mlflow-log`
+(the write side of the seam above; same file inputs as the gate's file
+mode — lm-eval's `,none` aggregation suffix is stripped from the logged
+metric names, since MLflow rejects commas in metric names), and then runs
+`evals-gate --experiment --run-name evals-<runId>` itself — gating on
+exactly the run it just logged — so the Job's exit
+status is the gate verdict:
+
+```bash
+make evals-in-cluster            # triggers the Job and waits for it
+```
+
+The Job is rendered by `chart/templates/eval-job.yaml` (values
+`evals.job.*`, disabled by default) and runs the `noka-evals` image
+(`packages/evals/Containerfile`, heavy runners baked in). What stays on
+the CI runner: the base-vs-tuned comparison report and the base MCQ leg —
+both need a separate base endpoint to be meaningful (see APPENG-7098),
+and `make evals-run` continues to cover them.
 
 ## Tests
 
