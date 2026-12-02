@@ -278,7 +278,7 @@ guardrails:
   configId: noka
 
 # ─── Data Science Pipelines (fine-tuning chain) ─────────────────
-# DataSciencePipelineApplication (DSPA) for the fine-tuning chain —
+# DataSciencePipelinesApplication (DSPA) for the fine-tuning chain —
 # the platform orchestration decision recorded in APPENG-7105: when the
 # chain (SDG → OSFT TrainJob → evals → promotion gate → MLflow registry
 # promotion, GAP-08/11/12/14)
@@ -437,8 +437,9 @@ evals:
     experimentName: noka-evals
     # -- Wall-clock budget (seconds) for one eval run; a wedged leg is
     # killed here so the Job flips to Failed. Keep make's EVAL_JOB_WAIT
-    # above this (it is 125m).
-    activeDeadlineSeconds: 7200
+    # above this (it is 185m). The judge leg (110 BFF chats + 110 judge
+    # calls) roughly doubles the run vs MCQ+RAGAS alone.
+    activeDeadlineSeconds: 10800
     # -- httpx per-read-gap timeout (seconds) for the eval runner's BFF
     # stream calls (REQUEST_TIMEOUT_SECONDS env in the Job). The BFF emits
     # SSE keepalive pings every 15s during model generation gaps, so reads
@@ -446,6 +447,52 @@ evals:
     # is a safety ceiling over a fully silent stream, not the expected
     # chat duration.
     requestTimeoutSeconds: "900"
+    # -- Composite-leg toggles for the eval Job. Both on (default) = the
+    # full composite gate. Turning either off means no composite can be
+    # computed, so the run gates judge-only (the judge leg must then stay
+    # enabled — the chart refuses to render otherwise). Both off +
+    # judge on = a fast judge-leg smoke run (make evals-in-cluster
+    # EVAL_MCQ_ENABLED=false EVAL_RAGAS_ENABLED=false).
+    mcq:
+      # -- Run the telecom MCQ (lm-eval) leg in the eval Job.
+      enabled: true
+    ragas:
+      # -- Run the RAGAS (RAG quality) leg in the eval Job.
+      enabled: true
+    # -- Judge leg (APPENG-7122): LLM-as-judge correctness + refusal +
+    # contrast grading. url/model empty = self-judging (the judge falls
+    # back to the deployed model server's endpoint); set them to point
+    # the judge at any other OpenAI-compatible chat-completions endpoint.
+    # apiKey is the bearer token for authenticated endpoints (default
+    # "EMPTY" suits in-cluster endpoints that ignore auth).
+    judge:
+      # -- Run the judge leg in the eval Job. false skips the judge step
+      # entirely: the run logs no judge metrics and the gate falls back
+      # to the composite-only verdict (make evals-in-cluster
+      # EVAL_JUDGE_ENABLED=false). Leave true for gating runs — refusal
+      # and correctness thresholds only exist with the leg on.
+      enabled: true
+      # -- Smoke-run subset: randomly sample N questions per fixture set
+      # (0 = judge every fixture, the gating default). Sampled with a
+      # fixed seed, so reruns judge the same subset. Wired from
+      # make evals-in-cluster via the EVAL_JUDGE_SAMPLE_* env vars.
+      sample:
+        questions: 0
+        offTopic: 0
+        contrast: 0
+        seed: 0
+      url: ""
+      model: ""
+      # -- Bearer token for the judge endpoint (evals.job.judge.url).
+      # Unset = "EMPTY" (in-cluster endpoints ignore auth). Supplied at
+      # deploy time (--set), never committed; mounted via Secret.
+      apiKey: ""
+      # -- Gate thresholds for the judge metrics. Initial guesses
+      # pending the calibration run (APPENG-7122 acceptance criterion);
+      # tune per deployment via HELM_SET. The same packaged defaults
+      # (evals.composite) apply to local file-mode gate runs without env.
+      correctnessThreshold: "0.75"
+      refusalThreshold: "0.9"
     resources:
       requests:
         cpu: 500m

@@ -5,6 +5,9 @@
 {{- if not .Values.evals.job.runId }}
 {{- fail "evals.job.runId must be set when evals.job.enabled=true (it names the Job, so every run needs a fresh id — make evals-in-cluster bumps it)" }}
 {{- end }}
+{{- if and (not (and .Values.evals.job.mcq.enabled .Values.evals.job.ragas.enabled)) (not .Values.evals.job.judge.enabled) }}
+{{- fail "evals.job: the composite gate needs both mcq.enabled and ragas.enabled; with either disabled, judge.enabled must be true (judge-only gating — a run gating on nothing would pass by silence)" }}
+{{- end }}
 # In-cluster eval runner (APPENG-7099): the lm-eval and RAGAS legs run
 # here against in-cluster endpoints — the model-server Service and the
 # BFF Service directly, no CI port-forward. The Job then logs the gating
@@ -87,18 +90,48 @@ spec:
               )
               sys.exit(1)
               '
+              {{- if .Values.evals.job.mcq.enabled }}
               echo "== lm-eval (telecom MCQ) =="
               BASE_URL="$MODEL_URL" MODEL_NAME="$MODEL_NAME" \
                 OUTPUT_DIR=eval-results/lm-eval-tuned ./run_lm_eval.sh
+              {{- end }}
+              {{- if .Values.evals.job.ragas.enabled }}
               echo "== RAGAS (RAG quality) =="
               evals-ragas \
                 --bff-url "$BFF_URL" \
-                --questions /app/ragas/noc_questions.jsonl \
+                --questions /app/fixtures/noc_questions.jsonl \
                 --output eval-results/ragas.json
+              {{- end }}
+              {{- if .Values.evals.job.judge.enabled }}
+              echo "== Judge (correctness + refusal + contrast) =="
+              # Third eval leg (APPENG-7122): grades BFF answers against
+              # ground truths (correctness), checks off-topic refusals,
+              # and tracks over-refusal contrast. The judge endpoint
+              # defaults to the deployed model server (self-judging) via
+              # EVAL_MODEL_* when EVAL_JUDGE_* are unset.
+              evals-judge \
+                --bff-url "$BFF_URL" \
+                --register-experiment "$MLFLOW_EXPERIMENT" \
+                --questions /app/fixtures/noc_questions.jsonl \
+                --off-topic /app/fixtures/off_topic_questions.jsonl \
+                --contrast /app/fixtures/contrast_questions.jsonl \
+                --sample-questions {{ .Values.evals.job.judge.sample.questions }} \
+                --sample-off-topic {{ .Values.evals.job.judge.sample.offTopic }} \
+                --sample-contrast {{ .Values.evals.job.judge.sample.contrast }} \
+                --sample-seed {{ .Values.evals.job.judge.sample.seed }} \
+                --output eval-results/judge.json
+              {{- end }}
               echo "== Log gating metrics to MLflow =="
               evals-mlflow-log \
+                {{- if .Values.evals.job.mcq.enabled }}
                 --lm-eval eval-results/lm-eval-tuned/results.json \
+                {{- end }}
+                {{- if .Values.evals.job.ragas.enabled }}
                 --ragas eval-results/ragas.json \
+                {{- end }}
+                {{- if .Values.evals.job.judge.enabled }}
+                --judge eval-results/judge.json \
+                {{- end }}
                 --experiment "$MLFLOW_EXPERIMENT" \
                 --run-name "evals-{{ .Values.evals.job.runId }}"
               echo "== Promotion gate (deployed configuration) =="
@@ -145,6 +178,52 @@ spec:
             # runner goes through the UI route's proxy instead).
             - name: BFF_URL
               value: {{ printf "http://%s:8000" (include "noka.serviceName" (dict "root" . "name" "bff")) | quote }}
+            {{- if .Values.evals.job.judge.enabled }}
+            # Judge leg (APPENG-7122): an empty url/model means
+            # self-judging — the judge falls back to the model server
+            # resolved above (EVAL_MODEL_API_URL / EVAL_MODEL_NAME). Set
+            # evals.job.judge.url/.model to point the judge at a
+            # different OpenAI-compatible endpoint.
+            - name: EVAL_JUDGE_URL
+              value: {{ .Values.evals.job.judge.url | quote }}
+            - name: EVAL_JUDGE_MODEL
+              value: {{ .Values.evals.job.judge.model | quote }}
+            {{- with .Values.evals.job.judge.apiKey }}
+            # Bearer token for authenticated judge endpoints; the default
+            # "EMPTY" (the vLLM/llama-server convention) covers in-cluster
+            # endpoints that ignore auth entirely.
+            - name: EVAL_JUDGE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: eval-judge-key
+                  key: EVAL_JUDGE_API_KEY
+            {{- end }}
+            # Gate thresholds, chart-configurable (evals.job.judge.*
+            # in values.yaml) and per-deployment overridable via HELM_SET.
+            {{- with .Values.evals.job.judge.correctnessThreshold }}
+            - name: EVAL_JUDGE_CORRECTNESS_THRESHOLD
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.evals.job.judge.refusalThreshold }}
+            - name: EVAL_JUDGE_REFUSAL_THRESHOLD
+              value: {{ . | quote }}
+            {{- end }}
+            {{- else }}
+            # Judge leg disabled (evals.job.judge.enabled=false): this
+            # run logs no judge metrics, so tell the gate that their
+            # absence is expected — without this env it fail-closes on
+            # any run lacking judge/<metric> (pre-judge runs must not
+            # gate as a pass).
+            - name: EVAL_JUDGE_REQUIRED
+              value: "false"
+            {{- end }}
+            # Composite legs: both MCQ and RAGAS must run for the
+            # composite gate. When either is skipped the run gates
+            # judge-only, and this env tells the gate that the absent
+            # MCQ/RAGAS metrics are expected (without it, the gate
+            # fail-closes on any run lacking them).
+            - name: EVAL_COMPOSITE_REQUIRED
+              value: {{ ternary "true" "false" (and .Values.evals.job.mcq.enabled .Values.evals.job.ragas.enabled) | quote }}
             # Per-read-gap timeout for the BFF stream in pairs.py; see
             # evals.job.requestTimeoutSeconds in values.yaml.
             - name: REQUEST_TIMEOUT_SECONDS

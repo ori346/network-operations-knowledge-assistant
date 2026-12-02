@@ -13,6 +13,19 @@
 #   - NAMESPACE (required), HELM_RELEASE (default: noka)
 #   - EVAL_JOB_WAIT (default: 125m; accepted suffixes s/m/h, bare = seconds)
 #     — max wall-clock wait for the Job
+#   - EVAL_MCQ_ENABLED / EVAL_RAGAS_ENABLED (default: true) — false skips
+#     that composite leg; with either off the run gates judge-only (the
+#     judge leg must stay enabled). Both off = judge-only smoke run.
+#   - EVAL_JUDGE_ENABLED (default: true) — false skips the judge leg;
+#     the run gates composite-only and takes roughly half the time
+#   - EVAL_JUDGE_URL / EVAL_JUDGE_MODEL / EVAL_JUDGE_API_KEY
+#     (default: empty) — judge endpoint overrides; empty = self-judging
+#     (the deployed model server) with no bearer token
+#   - EVAL_JUDGE_SAMPLE_QUESTIONS / EVAL_JUDGE_SAMPLE_OFF_TOPIC /
+#     EVAL_JUDGE_SAMPLE_CONTRAST / EVAL_JUDGE_SAMPLE_SEED (default: 0) —
+#     randomly sample N questions per judge fixture set (0 = all, the
+#     gating default); seeded so reruns judge the same subset. Smoke-run
+#     knob to cut the judge leg's wall-clock without disabling it.
 #
 # The wait is a poll loop, not `oc wait` + `wait -n`: oc wait exits
 # immediately on a transient API/connection error instead of retrying
@@ -94,12 +107,43 @@ hf_token_flags=()
 if [ -n "${HF_TOKEN:-}" ]; then
 	hf_token_flags=(--set "serving.hfToken=$HF_TOKEN")
 fi
+# Leg toggles: always pin them explicitly — the upgrade uses
+# --reuse-values, so a disable from a previous run would otherwise
+# stick. Anything but an explicit "false" runs the leg (the chart's own
+# default). The chart refuses to render when a composite leg is off but
+# the judge leg is too (nothing would gate).
+leg_enabled() { # explicit "false" -> false, anything else (incl. unset) -> true
+	if [ "$1" = "false" ]; then
+		echo false
+	else
+		echo true
+	fi
+}
+mcq_enabled=$(leg_enabled "${EVAL_MCQ_ENABLED:-true}")
+ragas_enabled=$(leg_enabled "${EVAL_RAGAS_ENABLED:-true}")
+judge_enabled=$(leg_enabled "${EVAL_JUDGE_ENABLED:-true}")
+# Judge endpoint overrides: same always-pinned treatment (a URL set
+# once must not stick to later runs). Use --set-literal for URLs,
+# model IDs and API keys to preserve their characters verbatim.
+judge_flags=(
+	--set "evals.job.mcq.enabled=$mcq_enabled"
+	--set "evals.job.ragas.enabled=$ragas_enabled"
+	--set "evals.job.judge.enabled=$judge_enabled"
+	--set "evals.job.judge.sample.questions=${EVAL_JUDGE_SAMPLE_QUESTIONS:-0}"
+	--set "evals.job.judge.sample.offTopic=${EVAL_JUDGE_SAMPLE_OFF_TOPIC:-0}"
+	--set "evals.job.judge.sample.contrast=${EVAL_JUDGE_SAMPLE_CONTRAST:-0}"
+	--set "evals.job.judge.sample.seed=${EVAL_JUDGE_SAMPLE_SEED:-0}"
+	--set-literal "evals.job.judge.url=${EVAL_JUDGE_URL:-}"
+	--set-literal "evals.job.judge.model=${EVAL_JUDGE_MODEL:-}"
+	--set-literal "evals.job.judge.apiKey=${EVAL_JUDGE_API_KEY:-}"
+)
 # --timeout 30m: the upgrade runs the same post-upgrade hooks `make
 # deploy` budgets 30m for (seed's OGX wait, model-sync); helm's default
 # 5m would cut them off mid-run.
 helm upgrade --install "$HELM_RELEASE" chart/ \
 	--namespace "$NAMESPACE" --reuse-values \
 	--set evals.job.enabled=true --set evals.job.runId="$run_id" \
+	"${judge_flags[@]}" \
 	"${hf_token_flags[@]}" \
 	--timeout 30m
 

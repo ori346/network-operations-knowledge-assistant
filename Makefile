@@ -63,7 +63,37 @@ GUARDRAILS_SMOKE_TIMEOUT ?= 30
 # terminal condition (Complete or Failed). Keep above the Job's
 # evals.job.activeDeadlineSeconds so a wedged leg flips the Job to Failed
 # (its deadline fires first) and the wait reports it, not a timeout.
-EVAL_JOB_WAIT ?= 125m
+EVAL_JOB_WAIT ?= 185m
+# -- Per-leg toggles for the in-cluster eval Job (chart values
+# evals.job.mcq.enabled / evals.job.ragas.enabled). Judge-only smoke
+# run — the judge leg alone, no MCQ/RAGAS, gates on the judge
+# thresholds: make evals-in-cluster EVAL_MCQ_ENABLED=false
+# EVAL_RAGAS_ENABLED=false.
+EVAL_MCQ_ENABLED ?= true
+EVAL_RAGAS_ENABLED ?= true
+# -- Run the judge leg (third eval leg) in the in-cluster eval Job.
+# false skips it: the run gates composite-only (MCQ + RAGAS) and takes
+# roughly half the time. Chart value: evals.job.judge.enabled. With
+# either composite leg disabled, the judge leg must stay enabled (the
+# chart refuses to render otherwise — nothing would gate).
+EVAL_JUDGE_ENABLED ?= true
+# -- Judge endpoint overrides for evals-in-cluster (chart values
+# evals.job.judge.url / .model / .apiKey). Empty = self-judging: the
+# deployed model server grades, no bearer token. Point at an external
+# OpenAI-compatible endpoint with all three; the API key reaches helm
+# the same way HF_TOKEN does (never committed).
+EVAL_JUDGE_URL ?=
+EVAL_JUDGE_MODEL ?=
+EVAL_JUDGE_API_KEY ?=
+# -- Judge smoke-run subset (chart values evals.job.judge.sample.*):
+# randomly sample N questions per judge fixture set, seeded so reruns
+# judge the same subset. 0 = judge every fixture (the gating default).
+# Example: 15 correctness / 10 off-topic / 10 contrast cuts the judge
+# leg's wall-clock roughly in half without disabling it.
+EVAL_JUDGE_SAMPLE_QUESTIONS ?= 0
+EVAL_JUDGE_SAMPLE_OFF_TOPIC ?= 0
+EVAL_JUDGE_SAMPLE_CONTRAST ?= 0
+EVAL_JUDGE_SAMPLE_SEED ?= 0
 # DSPA name (chart values pipelines.name) — the run-pod service account
 # and the ds-pipeline Route are named after it.
 PIPELINES_NAME ?= noka-pipelines
@@ -445,8 +475,11 @@ test-short-e2e:
 ## and the release deployed (make deploy). Requires an oc login. The wait
 ## logic lives in a bash script (Makefile recipes run under /bin/sh; the
 ## poll loop's transient-error handling needs bash).
+evals-in-cluster: private export EVAL_JUDGE_URL := $(value EVAL_JUDGE_URL)
+evals-in-cluster: private export EVAL_JUDGE_MODEL := $(value EVAL_JUDGE_MODEL)
+evals-in-cluster: private export EVAL_JUDGE_API_KEY := $(value EVAL_JUDGE_API_KEY)
 evals-in-cluster: helm-dep
-	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) EVAL_JOB_WAIT=$(EVAL_JOB_WAIT) bash scripts/ci/run-evals-in-cluster.sh
+	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) EVAL_JOB_WAIT=$(EVAL_JOB_WAIT) EVAL_MCQ_ENABLED=$(EVAL_MCQ_ENABLED) EVAL_RAGAS_ENABLED=$(EVAL_RAGAS_ENABLED) EVAL_JUDGE_ENABLED=$(EVAL_JUDGE_ENABLED) EVAL_JUDGE_SAMPLE_QUESTIONS=$(EVAL_JUDGE_SAMPLE_QUESTIONS) EVAL_JUDGE_SAMPLE_OFF_TOPIC=$(EVAL_JUDGE_SAMPLE_OFF_TOPIC) EVAL_JUDGE_SAMPLE_CONTRAST=$(EVAL_JUDGE_SAMPLE_CONTRAST) EVAL_JUDGE_SAMPLE_SEED=$(EVAL_JUDGE_SAMPLE_SEED) bash scripts/ci/run-evals-in-cluster.sh
 
 # Fine-tuning pipeline (APPENG-7105). The chart renders the compiled
 # Pipeline/PipelineVersion CRs from chart/files/pipeline-manifest.yaml —
