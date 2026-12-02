@@ -11,7 +11,12 @@ from pathlib import Path
 
 import pytest
 import yaml
-from noka_pipeline.definition import PipelineConfig, PipelineImages, build_fine_tuning_pipeline
+from noka_pipeline.definition import (
+    PipelineConfig,
+    PipelineImages,
+    StepTimeouts,
+    build_fine_tuning_pipeline,
+)
 
 BASE_MODEL = "openai/gpt-oss-20b"
 
@@ -63,6 +68,16 @@ def executor(ir: dict, name: str) -> dict:
 
 def container_of(ir: dict, name: str) -> dict:
     return executor(ir, name)["container"]
+
+
+def env_of(container: dict) -> dict:
+    """Env as a name->value dict, but first refuse duplicate names:
+    Kubernetes rejects them at pod admission, so a compile bug that
+    sets one env var twice must fail here, not in the cluster."""
+    names = [e["name"] for e in container["env"]]
+    duplicates = sorted({n for n in names if names.count(n) > 1})
+    assert not duplicates, f"duplicate env names in compiled step: {duplicates}"
+    return {e["name"]: e["value"] for e in container["env"]}
 
 
 def test_steps_chain_inside_the_exit_handler(compiled):
@@ -142,7 +157,7 @@ def test_evals_step_targets_per_run_endpoints(compiled):
     positional = command[4:]
     assert positional[0] == "http://noka-eval-bff-$(NOKA_PIPELINE_RUN_ID):8000"
     assert positional[1] == "$(NOKA_PIPELINE_RUN_ID)"
-    env = {e["name"]: e["value"] for e in container["env"]}
+    env = env_of(container)
     assert env["MODEL_URL"] == "http://noka-tuned-llm"
     assert env["MODEL_NAME"] == BASE_MODEL
     assert env["EVAL_MODEL_API_URL"] == "http://noka-tuned-llm/v1"
@@ -152,7 +167,7 @@ def test_evals_step_targets_per_run_endpoints(compiled):
 
 def test_sdg_step_talks_to_the_teacher(compiled):
     container = container_of(compiled["ir"], "sdg")
-    env = {e["name"]: e["value"] for e in container["env"]}
+    env = env_of(container)
     assert env["VLLM_API_BASE"] == "http://sdg-teacher:80/v1"
     assert env["TEACHER_MODEL"] == "openai/gpt-oss-120b"
     assert env["S4_BUCKET"] == "noka-artifacts"
@@ -215,6 +230,62 @@ def test_step_timeouts(compiled):
     assert platform["exec-sdg"]["activeDeadlineSeconds"] == "14400"
     assert platform["exec-osft-train"]["activeDeadlineSeconds"] == "43200"
     assert platform["exec-evals"]["activeDeadlineSeconds"] == "14400"
+
+
+def test_step_timeouts_follow_the_config(tmp_path):
+    """The deadlines are chart values (pipelines.timeouts.*) baked at
+    compile time — a per-deployment override reaches every step."""
+    from kfp.compiler import Compiler
+
+    config = make_config(
+        step_timeouts=StepTimeouts(sdg=60, train=120, evals=180, endpoints=240, promote=300)
+    )
+    package = tmp_path / "pipeline.yaml"
+    Compiler().compile(
+        build_fine_tuning_pipeline(config),
+        package_path=str(package),
+        pipeline_name="noka-fine-tuning",
+    )
+    platform = list(yaml.safe_load_all(package.read_text(encoding="utf-8")))[1]
+    executors = platform["platforms"]["kubernetes"]["deploymentSpec"]["executors"]
+    assert executors["exec-sdg"]["activeDeadlineSeconds"] == "60"
+    assert executors["exec-osft-train"]["activeDeadlineSeconds"] == "120"
+    assert executors["exec-evals"]["activeDeadlineSeconds"] == "180"
+    assert executors["exec-eval-endpoints-up"]["activeDeadlineSeconds"] == "240"
+    assert executors["exec-promote"]["activeDeadlineSeconds"] == "300"
+
+
+def test_evals_step_carries_the_gate_contract(compiled):
+    """The gate (evals-gate, MLflow mode) reads its contract from env:
+    judge metrics are expected-absent (the judge leg is eval-Job-only
+    so far — the run gates composite-only), and the judge thresholds
+    come from chart values when set."""
+    env = env_of(container_of(compiled["ir"], "evals"))
+    assert env["EVAL_JUDGE_REQUIRED"] == "false"
+
+
+def test_evals_step_sets_judge_thresholds_when_configured(tmp_path):
+    from kfp.compiler import Compiler
+
+    config = make_config(judge_correctness_threshold="0.6", judge_refusal_threshold="0.95")
+    package = tmp_path / "pipeline.yaml"
+    Compiler().compile(
+        build_fine_tuning_pipeline(config),
+        package_path=str(package),
+        pipeline_name="noka-fine-tuning",
+    )
+    ir = list(yaml.safe_load_all(package.read_text(encoding="utf-8")))[0]
+    env = env_of(container_of(ir, "evals"))
+    assert env["EVAL_JUDGE_CORRECTNESS_THRESHOLD"] == "0.6"
+    assert env["EVAL_JUDGE_REFUSAL_THRESHOLD"] == "0.95"
+
+
+def test_evals_step_leaves_thresholds_unset_by_default(compiled):
+    """No thresholds configured (empty chart values) = no env = the
+    gate applies its packaged defaults."""
+    env = env_of(container_of(compiled["ir"], "evals"))
+    assert "EVAL_JUDGE_CORRECTNESS_THRESHOLD" not in env
+    assert "EVAL_JUDGE_REFUSAL_THRESHOLD" not in env
 
 
 def test_pipeline_parameters_are_the_training_hyperparameters(compiled):
