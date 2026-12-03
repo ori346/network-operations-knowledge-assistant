@@ -138,7 +138,14 @@ class MlflowEvalsClient:
                 # CLIs' error contracts.
                 raise MlflowResultsError(f"MLflow {RUNS_SEARCH} returned a non-list 'runs' value")
             for run in runs:
-                if run.get("info", {}).get("status") != "FINISHED":
+                if not isinstance(run, dict):
+                    # A non-object run entry (e.g. a bare string) passes the
+                    # list guard above but dies as AttributeError on the
+                    # first .get — outside both CLIs' error contracts.
+                    raise MlflowResultsError(
+                        f"MLflow {RUNS_SEARCH} returned a non-object run entry: {run!r}"
+                    )
+                if _run_section(run, "info").get("status") != "FINISHED":
                     continue
                 if run_name is not None and _run_name_of(run) != run_name:
                     continue
@@ -341,16 +348,40 @@ class MlflowEvalsClient:
         )
 
 
+def _run_section(run: dict, name: str) -> dict:
+    """A run's ``info``/``data`` section, which must be an object when present.
+
+    ``runs/search`` answers each run as ``{info: {...}, data: {...}}``; a
+    front returning a non-object section (e.g. ``"info": "FINISHED"`` or
+    ``"data": []``) passes the body/list/element guards but dies as
+    AttributeError inside the run loop — outside both CLIs' error
+    contracts.
+    """
+    section = run.get(name, {})
+    if not isinstance(section, dict):
+        raise MlflowResultsError(
+            f"MLflow {RUNS_SEARCH} returned a run whose {name!r} is not an object: {section!r}"
+        )
+    return section
+
+
 def _run_name_of(run: dict) -> str | None:
     """A run's ``mlflow.runName`` tag value, if set.
 
     ``runs/search`` returns tags as a list of ``{key, value}`` entries
-    under ``data.tags`` (the write side sends the same shape).
+    under ``data.tags`` (the write side sends the same shape). A non-list
+    tags value or a non-dict entry must die as a named MlflowResultsError,
+    not an AttributeError/TypeError traceback — this runs for every
+    FINISHED run on the ``--run-name`` path before any metric is read.
     """
-    for tag in run.get("data", {}).get("tags", []):
-        if tag.get("key") == RUN_NAME_TAG:
-            value = tag.get("value")
-            return value if isinstance(value, str) else None
+    tags = _run_section(run, "data").get("tags", [])
+    try:
+        for tag in tags:
+            if tag.get("key") == RUN_NAME_TAG:
+                value = tag.get("value")
+                return value if isinstance(value, str) else None
+    except (AttributeError, TypeError) as error:
+        raise MlflowResultsError(f"malformed tag entry in MLflow run: {error!r}") from error
     return None
 
 
@@ -361,7 +392,7 @@ def _metrics_by_name(run: dict) -> dict[str, float]:
     list of ``{key, value, …}`` Metric objects (``service.proto``: ``repeated
     Metric metrics``); a plain dict is tolerated as an alternate shape.
     """
-    metrics = run.get("data", {}).get("metrics", [])
+    metrics = _run_section(run, "data").get("metrics", [])
     try:
         if isinstance(metrics, dict):
             return {key: float(value) for key, value in metrics.items()}
