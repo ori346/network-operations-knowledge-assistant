@@ -260,9 +260,12 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             image=images.bootstrap,
             command=["python", "-m", "bootstrap", "run-sdg"],
             args=[
-                "--reuse-key", dataset_s3_key,
-                "--output-key-path", training_key,
-                "--generated-key", config.train_data_s3_key,
+                "--reuse-key",
+                dataset_s3_key,
+                "--output-key-path",
+                training_key,
+                "--generated-key",
+                config.train_data_s3_key,
             ],
         )
 
@@ -368,9 +371,11 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             image=images.bootstrap,
             command=["python", "-m", "bootstrap", "eval-endpoints", "down"],
             args=[
-                "--run-id", RUN_ID,
+                "--run-id",
+                RUN_ID,
                 "--cleanup-trainer",
-                "--development-dataset", dataset_s3_key,
+                "--development-dataset",
+                dataset_s3_key,
             ],
         )
 

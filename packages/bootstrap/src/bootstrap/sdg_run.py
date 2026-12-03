@@ -206,9 +206,11 @@ def reuse_dataset(key: str, settings: S4Settings, client) -> str:
             row = json.loads(line)
         except json.JSONDecodeError as error:
             raise SdgError(f"{uri} line {line_number}: {error.msg}") from error
-        if not isinstance(row, dict) or not all(
-            _has_content(row, column) for column in REQUIRED_REUSE_COLUMNS
-        ) or isinstance(row.get("messages"), list):
+        if (
+            not isinstance(row, dict)
+            or not all(_has_content(row, column) for column in REQUIRED_REUSE_COLUMNS)
+            or isinstance(row.get("messages"), list)
+        ):
             raise SdgError(
                 f"{uri} line {line_number}: expected SDG document, question and response"
             )

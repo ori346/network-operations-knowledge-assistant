@@ -91,7 +91,8 @@ def test_steps_chain_inside_the_exit_handler(compiled):
     inner = compiled["ir"]["components"]["comp-exit-handler-1"]["dag"]["tasks"]
     assert inner["osft-train"]["dependentTasks"] == ["sdg"]
     assert inner["osft-train"]["inputs"]["parameters"]["training_key"]["taskOutputParameter"] == {
-        "producerTask": "sdg", "outputParameterKey": "training_key",
+        "producerTask": "sdg",
+        "outputParameterKey": "training_key",
     }
     gate = inner["condition-2"]
     assert gate["dependentTasks"] == ["osft-train"]

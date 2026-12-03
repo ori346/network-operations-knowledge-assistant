@@ -258,9 +258,18 @@ def test_development_teardown_only_removes_an_unfinished_run_trainer(monkeypatch
     }
     server.objects[bridge] = {}
 
-    assert eval_endpoints_main([
-        "down", "--run-id", RUN_ID, "--cleanup-trainer",
-        "--development-dataset", "sdg/sdg_output.jsonl",
-    ]) == 0
+    assert (
+        eval_endpoints_main(
+            [
+                "down",
+                "--run-id",
+                RUN_ID,
+                "--cleanup-trainer",
+                "--development-dataset",
+                "sdg/sdg_output.jsonl",
+            ]
+        )
+        == 0
+    )
     assert bridge in server.objects
     assert (trainer in server.objects) == terminal
