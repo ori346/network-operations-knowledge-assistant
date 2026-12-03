@@ -292,7 +292,7 @@ osft:
   learningRate: "1.0e-4"
   resources:
     requests:
-      cpu: "8"
+      cpu: "7"
       memory: 48Gi
       nvidia.com/gpu: "1"
     limits:

@@ -131,6 +131,16 @@ def terminal_condition(trainjob: dict) -> tuple[str, str] | None:
     return None
 
 
+def clean_up_active_trainjob(client: K8sClient, run_id: str) -> None:
+    name = f"osft-train-{run_id}"
+    trainjob = client.get("TrainJob", name)
+    if trainjob is None or terminal_condition(trainjob):
+        return
+    if trainjob.get("metadata", {}).get("labels", {}).get("noka-pipeline-run") == run_id:
+        client.delete("TrainJob", name)
+        logger.info("deleted unfinished TrainJob %s", name)
+
+
 def launch_trainjob(
     client: K8sClient,
     manifest: dict,

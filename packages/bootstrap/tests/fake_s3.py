@@ -1,5 +1,6 @@
 """Minimal in-memory S3 client double for unit tests."""
 
+from io import BytesIO
 from pathlib import Path
 
 
@@ -66,7 +67,7 @@ class FakeS3Client:
             # Real S3 answers a GetObject miss with NoSuchKey; callers
             # branch on that code.
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        return {"Body": _BytesBody(content)}
+        return {"Body": BytesIO(content)}
 
     def _put(self, bucket: str, key: str, content: bytes) -> None:
         self.objects[(bucket, key)] = content
@@ -109,11 +110,3 @@ def _md5(content: bytes) -> str:
     import hashlib
 
     return hashlib.md5(content).hexdigest()  # noqa: S324
-
-
-class _BytesBody:
-    def __init__(self, content: bytes) -> None:
-        self._content = content
-
-    def read(self) -> bytes:
-        return self._content

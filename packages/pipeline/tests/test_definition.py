@@ -90,9 +90,19 @@ def test_steps_chain_inside_the_exit_handler(compiled):
 
     inner = compiled["ir"]["components"]["comp-exit-handler-1"]["dag"]["tasks"]
     assert inner["osft-train"]["dependentTasks"] == ["sdg"]
-    assert inner["eval-endpoints-up"]["dependentTasks"] == ["osft-train"]
-    assert inner["evals"]["dependentTasks"] == ["eval-endpoints-up"]
-    assert inner["promote"]["dependentTasks"] == ["evals"]
+    assert inner["osft-train"]["inputs"]["parameters"]["training_key"]["taskOutputParameter"] == {
+        "producerTask": "sdg",
+        "outputParameterKey": "training_key",
+    }
+    gate = inner["condition-2"]
+    assert gate["dependentTasks"] == ["osft-train"]
+    assert gate["triggerPolicy"]["condition"] == (
+        "inputs.parameter_values['pipelinechannel--dataset_s3_key'] == ''"
+    )
+    full_run = compiled["ir"]["components"][gate["componentRef"]["name"]]["dag"]["tasks"]
+    assert set(full_run) == {"eval-endpoints-up", "evals", "promote"}
+    assert full_run["evals"]["dependentTasks"] == ["eval-endpoints-up"]
+    assert full_run["promote"]["dependentTasks"] == ["evals"]
 
 
 def test_caching_disabled_on_every_step(compiled):
@@ -318,6 +328,7 @@ def test_pipeline_parameters_are_the_training_hyperparameters(compiled):
     are baked at compile time."""
     parameters = compiled["ir"]["root"]["inputDefinitions"]["parameters"]
     assert set(parameters) == {
+        "dataset_s3_key",
         "epochs",
         "effective_batch_size",
         "learning_rate",

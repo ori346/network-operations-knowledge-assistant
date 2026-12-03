@@ -6,6 +6,7 @@ flow-resolution tests at the bottom run against the real sdg_hub —
 Containerfile bakes into the job image.
 """
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from bootstrap.sdg_run import (
     SDG_OUTPUT_S3_KEY,
     SdgError,
     _flow_yaml_path,
+    reuse_dataset,
     run_sdg,
 )
 
@@ -583,3 +585,54 @@ def test_run_sdg_fails_fast_when_the_probe_gets_a_permanent_4xx(monkeypatch):
             run_flows=fake_run_flows,
         )
     assert transient.probes >= 1
+
+
+def test_sdg_resumes_completed_batches_after_timeout(monkeypatch):
+    from bootstrap import sdg_run
+
+    client = make_client(SEED_ROWS)
+    processed = []
+
+    def generate(seed_rows, teacher):
+        processed.append(seed_rows[0]["domain"])
+        if len(processed) == 2:
+            raise TimeoutError("teacher timed out")
+        return {
+            name: [{"question": "What failed?", "response": "The link."}]
+            for name in sdg_run.FLOW_NAMES
+        }
+
+    monkeypatch.setattr(sdg_run, "SEED_BATCH_SIZE", 1)
+    monkeypatch.setattr(sdg_run, "_run_flows", generate)
+    with pytest.raises(TimeoutError):
+        run_sdg(settings=make_settings(), client=client, teacher=FakeTeacher())
+
+    counts = run_sdg(settings=make_settings(), client=client, teacher=FakeTeacher())
+    assert processed == ["core", "ran", "ran"]
+    assert counts == dict.fromkeys(sdg_run.FLOW_NAMES, 2)
+
+
+@pytest.mark.parametrize("body", [b"", b"invalid", b"null", b'{"document":"doc","question":"q"}'])
+def test_reuse_rejects_invalid_dataset_before_publishing(body):
+    client = FakeS3Client()
+    client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)] = body
+    with pytest.raises(SdgError):
+        reuse_dataset(SDG_OUTPUT_S3_KEY, make_settings(), client)
+    assert not client.put_calls
+
+
+def test_reuse_validates_and_passes_the_exact_snapshot_to_training(tmp_path, monkeypatch):
+    from bootstrap import sdg_run
+
+    client = FakeS3Client()
+    body = b'{"document":"doc","question":"q","response":"a"}'
+    client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)] = body
+    monkeypatch.setenv("S4_BUCKET", BUCKET)
+    monkeypatch.setattr(sdg_run, "s4_client", lambda _settings: client)
+    output = tmp_path / "params" / "dataset"
+    assert sdg_run.main(["--reuse-key", SDG_OUTPUT_S3_KEY, "--output-key-path", str(output)]) == 0
+
+    client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)] = b"new data"
+    snapshot = output.read_text()
+    assert snapshot == f"sdg/snapshots/{hashlib.sha256(body).hexdigest()}.jsonl"
+    assert client.objects[(BUCKET, snapshot)] == body

@@ -255,14 +255,23 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
     checkpoint_uri = config.checkpoint_s3_uri()
 
     @dsl.container_component
-    def sdg():
+    def sdg(dataset_s3_key: str, training_key: dsl.OutputPath(str)):
         return dsl.ContainerSpec(
             image=images.bootstrap,
             command=["python", "-m", "bootstrap", "run-sdg"],
+            args=[
+                "--reuse-key",
+                dataset_s3_key,
+                "--output-key-path",
+                training_key,
+                "--generated-key",
+                config.train_data_s3_key,
+            ],
         )
 
     @dsl.container_component
     def osft_train(
+        training_key: str,
         epochs: int = 3,
         effective_batch_size: int = 32,
         learning_rate: str = "1.0e-4",
@@ -281,7 +290,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
                 "--bucket",
                 config.bucket,
                 "--train-data-s3-key",
-                config.train_data_s3_key,
+                training_key,
                 "--checkpoint-s3-prefix",
                 config.checkpoint_s3_prefix,
                 "--unfreeze-rank-ratio",
@@ -357,11 +366,17 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
         )
 
     @dsl.container_component
-    def eval_endpoints_down():
+    def eval_endpoints_down(dataset_s3_key: str):
         return dsl.ContainerSpec(
             image=images.bootstrap,
             command=["python", "-m", "bootstrap", "eval-endpoints", "down"],
-            args=["--run-id", RUN_ID],
+            args=[
+                "--run-id",
+                RUN_ID,
+                "--cleanup-trainer",
+                "--development-dataset",
+                dataset_s3_key,
+            ],
         )
 
     @dsl.pipeline(
@@ -373,17 +388,18 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
         ),
     )
     def fine_tuning(
+        dataset_s3_key: str = "",
         epochs: int = 3,
         effective_batch_size: int = 32,
         learning_rate: str = "1.0e-4",
         unfreeze_rank_ratio: str = "0.25",
     ):
         # Caching off — a cache-hit teardown would skip the delete and leak the GPU.
-        teardown = eval_endpoints_down()
+        teardown = eval_endpoints_down(dataset_s3_key=dataset_s3_key)
         teardown.set_caching_options(False)
         set_image_pull_policy(teardown, "Always")
         with dsl.ExitHandler(exit_task=teardown):
-            sdg_task = sdg()
+            sdg_task = sdg(dataset_s3_key=dataset_s3_key)
             # Stable dev tag is re-pushed on rebuilds; without Always a node
             # that cached the older build runs stale code.
             set_image_pull_policy(sdg_task, "Always")
@@ -399,6 +415,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             set_timeout(sdg_task, config.step_timeouts.sdg)
 
             train_task = osft_train(
+                training_key=sdg_task.outputs["training_key"],
                 epochs=epochs,
                 effective_batch_size=effective_batch_size,
                 learning_rate=learning_rate,
@@ -409,52 +426,56 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             set_timeout(train_task, config.step_timeouts.train)
             train_task.after(sdg_task)
 
-            up_task = eval_endpoints_up()
-            up_task.set_caching_options(False)
-            set_image_pull_policy(up_task, "Always")
-            set_timeout(up_task, config.step_timeouts.endpoints)
-            up_task.after(train_task)
+            with dsl.If(dataset_s3_key == "", name="evaluate-and-promote"):
+                up_task = eval_endpoints_up()
+                up_task.set_caching_options(False)
+                set_image_pull_policy(up_task, "Always")
+                set_timeout(up_task, config.step_timeouts.endpoints)
+                up_task.after(train_task)
 
-            evals_task = evals()
-            evals_task.set_env_variable("MODEL_URL", BRIDGE_SERVICE_URL)
-            evals_task.set_env_variable("MODEL_NAME", config.base_model)
-            evals_task.set_env_variable(
-                "EVAL_MODEL_API_URL", config.ragas_judge_url or f"{BRIDGE_SERVICE_URL}/v1"
-            )
-            evals_task.set_env_variable(
-                "EVAL_MODEL_NAME", config.ragas_judge_model or config.base_model
-            )
-            if config.embedding_model:
-                evals_task.set_env_variable("EVAL_EMBEDDING_API_URL", OGX_EMBEDDING_API_URL)
-                evals_task.set_env_variable("EVAL_EMBEDDING_MODEL", config.embedding_model)
-            evals_task.set_env_variable("LM_EVAL_CMD", "lm_eval")
-            evals_task.set_env_variable("HF_HOME", "/app/hf-cache")
-            # The judge leg is eval-Job-only so far; the run gates composite-only.
-            # Drop this when the judge leg lands in the pipeline.
-            evals_task.set_env_variable(JUDGE_REQUIRED_ENV, "false")
-            if config.judge_correctness_threshold:
+                evals_task = evals()
+                evals_task.set_env_variable("MODEL_URL", BRIDGE_SERVICE_URL)
+                evals_task.set_env_variable("MODEL_NAME", config.base_model)
                 evals_task.set_env_variable(
-                    JUDGE_CORRECTNESS_THRESHOLD_ENV, config.judge_correctness_threshold
+                    "EVAL_MODEL_API_URL", config.ragas_judge_url or f"{BRIDGE_SERVICE_URL}/v1"
                 )
-            if config.judge_refusal_threshold:
                 evals_task.set_env_variable(
-                    JUDGE_REFUSAL_THRESHOLD_ENV, config.judge_refusal_threshold
+                    "EVAL_MODEL_NAME", config.ragas_judge_model or config.base_model
                 )
-            _mlflow_env(evals_task, config)
-            _hf_token(evals_task, config)
-            evals_task.set_caching_options(False)
-            set_image_pull_policy(evals_task, "Always")
-            set_timeout(evals_task, config.step_timeouts.evals)
-            evals_task.after(up_task)
+                if config.embedding_model:
+                    evals_task.set_env_variable("EVAL_EMBEDDING_API_URL", OGX_EMBEDDING_API_URL)
+                    evals_task.set_env_variable("EVAL_EMBEDDING_MODEL", config.embedding_model)
+                evals_task.set_env_variable("LM_EVAL_CMD", "lm_eval")
+                evals_task.set_env_variable("HF_HOME", "/app/hf-cache")
+                # The judge leg is eval-Job-only so far; the run gates composite-only.
+                # Drop this when the judge leg lands in the pipeline.
+                evals_task.set_env_variable(JUDGE_REQUIRED_ENV, "false")
+                if config.judge_correctness_threshold:
+                    evals_task.set_env_variable(
+                        JUDGE_CORRECTNESS_THRESHOLD_ENV, config.judge_correctness_threshold
+                    )
+                if config.judge_refusal_threshold:
+                    evals_task.set_env_variable(
+                        JUDGE_REFUSAL_THRESHOLD_ENV, config.judge_refusal_threshold
+                    )
+                _mlflow_env(evals_task, config)
+                _hf_token(evals_task, config)
+                evals_task.set_caching_options(False)
+                set_image_pull_policy(evals_task, "Always")
+                set_timeout(evals_task, config.step_timeouts.evals)
+                evals_task.after(up_task)
 
-            promote_task = promote(gate_report=evals_task.outputs["gate_report"])
-            _s4_env(promote_task, config.bucket)
-            _mlflow_env(promote_task, config)
-            promote_task.set_caching_options(False)
-            set_image_pull_policy(promote_task, "Always")
-            set_timeout(promote_task, config.step_timeouts.promote)
+                promote_task = promote(gate_report=evals_task.outputs["gate_report"])
+                _s4_env(promote_task, config.bucket)
+                _mlflow_env(promote_task, config)
+                promote_task.set_caching_options(False)
+                set_image_pull_policy(promote_task, "Always")
+                set_timeout(promote_task, config.step_timeouts.promote)
 
-        for task in (train_task, up_task, evals_task, promote_task, teardown):
+                for task in (up_task, evals_task, promote_task):
+                    use_field_path_as_env(task, RUN_ID_ENV, RUN_ID_FIELD)
+
+        for task in (train_task, teardown):
             use_field_path_as_env(task, RUN_ID_ENV, RUN_ID_FIELD)
 
     return fine_tuning

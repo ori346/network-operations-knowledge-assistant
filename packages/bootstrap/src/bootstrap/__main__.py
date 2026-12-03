@@ -49,7 +49,7 @@ from bootstrap.gsma_fetch import fetch_gsma
 from bootstrap.model_sync import sync_model
 from bootstrap.promote import main as promote_main
 from bootstrap.s4 import DOCUMENTS_S3_PREFIX
-from bootstrap.sdg_run import run_sdg
+from bootstrap.sdg_run import main as sdg_main
 from bootstrap.seed_corpus import seed_corpus
 from bootstrap.trainjob import main as trainjob_main
 from bootstrap.upload_corpus import upload_corpus
@@ -74,6 +74,7 @@ COMMAND_PARSERS = {
     "eval-endpoints": eval_endpoints_main,
     "launch-trainjob": trainjob_main,
     "promote-checkpoint": promote_main,
+    "run-sdg": sdg_main,
 }
 
 
@@ -98,8 +99,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     elif command == "fetch-gsma":
         results = fetch_gsma()
-    elif command == "run-sdg":
-        results = run_sdg()
     elif command == "sync-model":
         results = sync_model()
     elif command == "upload-corpus":
