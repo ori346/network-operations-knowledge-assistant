@@ -35,6 +35,7 @@ import sys
 import time
 
 from bootstrap.k8s import K8sClient, K8sError
+from bootstrap.trainjob import clean_up_active_trainjob
 
 logger = logging.getLogger(__name__)
 
@@ -330,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("action", choices=["up", "down"], help="apply + wait, or delete")
     parser.add_argument("--run-id", required=True, help="pipeline run id (names the objects)")
+    parser.add_argument("--cleanup-trainer", action="store_true")
+    parser.add_argument("--development-dataset", default="")
     parser.add_argument("--base-model", help="model being fine-tuned (served-model-name)")
     parser.add_argument("--checkpoint-s3-uri", help="raw S4 prefix of the tuned checkpoint")
     parser.add_argument("--bucket", default="noka-artifacts", help="S4 bucket")
@@ -359,7 +362,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         client = K8sClient()
         if args.action == "down":
-            tear_down(client, args.run_id)
+            try:
+                if not args.development_dataset:
+                    tear_down(client, args.run_id)
+            finally:
+                if args.cleanup_trainer:
+                    clean_up_active_trainjob(client, args.run_id)
             return 0
         missing = [
             flag

@@ -30,6 +30,8 @@ sdg_hub 0.9.x API notes (the version the lockfile pins):
   tutorial, examples/knowledge_tuning/enhanced_summary_knowledge_tuning).
 """
 
+import argparse
+import hashlib
 import json
 import logging
 import math
@@ -53,6 +55,8 @@ FLOW_NAMES = (
 # Consumed by the OSFT TrainJob only; deliberately absent from
 # artifacts.py DEFAULT_ARTIFACTS.
 SDG_OUTPUT_S3_KEY = "sdg/sdg_output.jsonl"
+SDG_SNAPSHOT_PREFIX = "sdg/snapshots"
+REQUIRED_REUSE_COLUMNS = ("document", "question", "response")
 # The sdg-teacher Service the chart renders (chart value sdg.teacherUrl).
 DEFAULT_TEACHER_API_BASE = "http://sdg-teacher:80/v1"
 TEACHER_API_BASE_ENV = "VLLM_API_BASE"
@@ -68,6 +72,8 @@ LITELLM_HOSTED_VLLM_PREFIX = "hosted_vllm/"
 # is below the 4h step budget and above any realistic queue wait.
 LITELLM_TIMEOUT_ENV = "SDG_LITELLM_TIMEOUT"
 DEFAULT_LITELLM_TIMEOUT = 600
+SEED_BATCH_SIZE = 32
+BATCH_CHECKPOINT_PREFIX = "sdg/batches/v1"
 MAX_COMPLETIONS_PER_PROMPT_ENV = "SDG_MAX_COMPLETIONS_PER_PROMPT"
 # Completion-token floor: reasoning teachers spend the budget on their
 # hidden reasoning channel before any content.
@@ -122,11 +128,14 @@ def run_sdg(
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
     teacher = teacher or _teacher_client()
-    run_flows = run_flows or _run_flows
 
     seed_rows = _read_seed_rows(client, settings.bucket)
     _wait_for_teacher(teacher)
-    generated = run_flows(seed_rows, teacher)
+    generated = (
+        run_flows(seed_rows, teacher)
+        if run_flows is not None
+        else _generate_batches(client, settings.bucket, seed_rows, teacher)
+    )
 
     counts = {flow_name: len(flow_rows) for flow_name, flow_rows in generated.items()}
     seed_count = len(seed_rows)
@@ -180,6 +189,101 @@ def run_sdg(
         SDG_OUTPUT_S3_KEY,
     )
     return counts
+
+
+def reuse_dataset(key: str, settings: S4Settings, client) -> str:
+    """Validate SDG JSONL and stage the exact validated bytes under their digest."""
+    uri = f"s3://{settings.bucket}/{key}"
+    if key != key.strip() or "://" in key or not key.endswith(".jsonl"):
+        raise SdgError("dataset must be a JSONL object key in the configured S4 bucket")
+    with client.get_object(Bucket=settings.bucket, Key=key)["Body"] as stream:
+        body = stream.read()
+    count = 0
+    for line_number, line in enumerate(body.decode("utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise SdgError(f"{uri} line {line_number}: {error.msg}") from error
+        if not isinstance(row, dict) or not all(
+            _has_content(row, column) for column in REQUIRED_REUSE_COLUMNS
+        ) or isinstance(row.get("messages"), list):
+            raise SdgError(
+                f"{uri} line {line_number}: expected SDG document, question and response"
+            )
+        count += 1
+    if not count:
+        raise SdgError(f"{uri} contains no SDG rows")
+    digest = hashlib.sha256(body).hexdigest()
+    snapshot = f"{SDG_SNAPSHOT_PREFIX}/{digest}.jsonl"
+    client.put_object(Bucket=settings.bucket, Key=snapshot, Body=body)
+    logger.info(
+        "SDG skipped: validated %d rows from %s; training on s3://%s/%s",
+        count,
+        uri,
+        settings.bucket,
+        snapshot,
+    )
+    return snapshot
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Generate or select an SDG training dataset")
+    parser.add_argument("--reuse-key", default="")
+    parser.add_argument("--generated-key", default=SDG_OUTPUT_S3_KEY)
+    parser.add_argument("--output-key-path", type=Path)
+    args = parser.parse_args(argv)
+    if args.reuse_key:
+        settings = S4Settings.from_env()
+        key = reuse_dataset(args.reuse_key, settings, s4_client(settings))
+    else:
+        for flow, count in run_sdg().items():
+            print(f"{flow} -> {count}")
+        key = args.generated_key
+    if args.output_key_path:
+        args.output_key_path.parent.mkdir(parents=True, exist_ok=True)
+        args.output_key_path.write_text(key, encoding="utf-8")
+    return 0
+
+
+def _generate_batches(client, bucket: str, seed_rows: list[dict], teacher) -> dict:
+    """Resume completed batches for identical inputs and teacher settings."""
+    identity = {
+        "teacher_url": str(teacher.base_url),
+        "teacher_model": _litellm_model_string(),
+        "max_completions": os.environ.get(MAX_COMPLETIONS_PER_PROMPT_ENV, "0"),
+        "flows": FLOW_NAMES,
+        "icl": ICL_EXAMPLE,
+        "seeds": seed_rows,
+        "batch_size": SEED_BATCH_SIZE,
+    }
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    generated = {name: [] for name in FLOW_NAMES}
+    for offset in range(0, len(seed_rows), SEED_BATCH_SIZE):
+        key = f"{BATCH_CHECKPOINT_PREFIX}/{digest}/{offset}.json"
+        batch = _load_batch(client, bucket, key)
+        if batch is None:
+            batch = _run_flows(seed_rows[offset : offset + SEED_BATCH_SIZE], teacher)
+            if not any(_degenerate_row_count(rows) for rows in batch.values()):
+                client.put_object(Bucket=bucket, Key=key, Body=json.dumps(batch).encode())
+        for name, rows in batch.items():
+            generated[name].extend(rows)
+        logger.info(
+            "SDG batch %d/%d processed",
+            offset // SEED_BATCH_SIZE + 1,
+            math.ceil(len(seed_rows) / SEED_BATCH_SIZE),
+        )
+    return generated
+
+
+def _load_batch(client, bucket: str, key: str) -> dict | None:
+    try:
+        return json.load(client.get_object(Bucket=bucket, Key=key)["Body"])
+    except client.exceptions.ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "NoSuchKey":
+            raise
+        return None
 
 
 def _read_seed_rows(client, bucket: str) -> list[dict]:

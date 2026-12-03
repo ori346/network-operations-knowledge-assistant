@@ -187,7 +187,7 @@ def config_from_values(values: dict) -> PipelineConfig:
     tag = values["global"]["imageTag"]
 
     def image(component: dict) -> str:
-        return f"{registry}/{component['image']}:{tag}"
+        return f"{registry}/{component['image']}:{component.get('imageTag') or tag}"
 
     # osft.baseModel defaults to serving.modelId in the chart templates.
     base_model = values["osft"].get("baseModel") or values["serving"].get("modelId")

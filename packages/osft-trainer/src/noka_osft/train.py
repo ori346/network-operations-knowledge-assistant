@@ -208,7 +208,7 @@ def _train_epochs(config: TrainConfig, setup: _TrainingSetup) -> None:
             (loss / config.gradient_accumulation_steps).backward()
             if step % config.gradient_accumulation_steps == 0 or step == len(order):
                 _optimizer_step(setup.model, optimizer)
-            if step % 10 == 0 or step == len(order):
+            if step == 1 or step % 10 == 0 or step == len(order):
                 logger.info(
                     "epoch %d/%d step %d/%d loss %.4f",
                     epoch,

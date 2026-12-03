@@ -244,3 +244,23 @@ def test_cli_down_exits_zero(monkeypatch):
     exit_code = eval_endpoints_main(["down", "--run-id", "r1"])
 
     assert exit_code == 0
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_development_teardown_only_removes_an_unfinished_run_trainer(monkeypatch, terminal):
+    server = FakeK8sServer("noka")
+    patch_k8s(monkeypatch, server)
+    trainer = ("TrainJob", f"osft-train-{RUN_ID}")
+    bridge = ("Service", BRIDGE_SERVICE_NAME)
+    server.objects[trainer] = {
+        "metadata": {"labels": {"noka-pipeline-run": RUN_ID}},
+        "status": {"conditions": [{"type": "Complete", "status": str(terminal)}]},
+    }
+    server.objects[bridge] = {}
+
+    assert eval_endpoints_main([
+        "down", "--run-id", RUN_ID, "--cleanup-trainer",
+        "--development-dataset", "sdg/sdg_output.jsonl",
+    ]) == 0
+    assert bridge in server.objects
+    assert (trainer in server.objects) == terminal

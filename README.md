@@ -328,6 +328,16 @@ This deploys the Data Science Pipeline Application (DSPA — requires the Data S
 make pipeline-run PIPELINE_PARAMS="--param epochs=5"
 ```
 
+#### Run one development epoch
+
+With the updated bootstrap image and pipeline version deployed, select an existing SDG JSONL key in the configured S4 bucket:
+
+```bash
+make pipeline-run PIPELINE_PARAMS="--param epochs=1 --param dataset-s3-key=sdg/sdg_output.jsonl"
+```
+
+The CPU dataset step validates the rows and logs the source URI and SHA-256 snapshot URI before the trainer is created. Development runs produce a run-scoped raw checkpoint and skip evaluation and promotion. Leave `dataset_s3_key` empty to run the full pipeline.
+
 The per-run hyperparameters (epochs, effective batch size, learning rate, unfreeze ratio) are pipeline parameters; everything about the model and stack is baked at compile time. Each run stands up its own serving path for the **tuned** checkpoint — a KServe InferenceService, a bridge Service (`noka-tuned-llm`, exposed to OGX as the inert `noka-llm-tuned` provider), and a per-run eval BFF — so the composite gate scores the candidate, not the deployed base model. The gate decides in-pipeline: a passing run stages the checkpoint to the gated `models/` prefix and registers it in MLflow; a failing run (or one killed mid-flight — the endpoints are an exit handler) leaves the serving layer untouched. The static chart TrainJob remains as the manual path when pipelines are disabled.
 
 ### Components

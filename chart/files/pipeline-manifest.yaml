@@ -20,27 +20,13 @@ spec:
   pipelineName: noka-fine-tuning
   pipelineSpec:
     components:
-      comp-eval-endpoints-down:
-        executorLabel: exec-eval-endpoints-down
-      comp-eval-endpoints-up:
-        executorLabel: exec-eval-endpoints-up
-      comp-evals:
-        executorLabel: exec-evals
-        outputDefinitions:
-          artifacts:
-            gate_report:
-              artifactType:
-                schemaTitle: system.Artifact
-                schemaVersion: 0.0.1
-      comp-exit-handler-1:
+      comp-condition-2:
         dag:
           tasks:
             eval-endpoints-up:
               cachingOptions: {}
               componentRef:
                 name: comp-eval-endpoints-up
-              dependentTasks:
-              - osft-train
               taskInfo:
                 name: eval-endpoints-up
             evals:
@@ -51,24 +37,6 @@ spec:
               - eval-endpoints-up
               taskInfo:
                 name: evals
-            osft-train:
-              cachingOptions: {}
-              componentRef:
-                name: comp-osft-train
-              dependentTasks:
-              - sdg
-              inputs:
-                parameters:
-                  effective_batch_size:
-                    componentInputParameter: pipelinechannel--effective_batch_size
-                  epochs:
-                    componentInputParameter: pipelinechannel--epochs
-                  learning_rate:
-                    componentInputParameter: pipelinechannel--learning_rate
-                  unfreeze_rank_ratio:
-                    componentInputParameter: pipelinechannel--unfreeze_rank_ratio
-              taskInfo:
-                name: osft-train
             promote:
               cachingOptions: {}
               componentRef:
@@ -83,14 +51,79 @@ spec:
                       producerTask: evals
               taskInfo:
                 name: promote
+        inputDefinitions:
+          parameters:
+            pipelinechannel--dataset_s3_key:
+              parameterType: STRING
+      comp-eval-endpoints-down:
+        executorLabel: exec-eval-endpoints-down
+        inputDefinitions:
+          parameters:
+            dataset_s3_key:
+              parameterType: STRING
+      comp-eval-endpoints-up:
+        executorLabel: exec-eval-endpoints-up
+      comp-evals:
+        executorLabel: exec-evals
+        outputDefinitions:
+          artifacts:
+            gate_report:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+      comp-exit-handler-1:
+        dag:
+          tasks:
+            condition-2:
+              componentRef:
+                name: comp-condition-2
+              dependentTasks:
+              - osft-train
+              inputs:
+                parameters:
+                  pipelinechannel--dataset_s3_key:
+                    componentInputParameter: pipelinechannel--dataset_s3_key
+              taskInfo:
+                name: evaluate-and-promote
+              triggerPolicy:
+                condition: inputs.parameter_values['pipelinechannel--dataset_s3_key']
+                  == ''
+            osft-train:
+              cachingOptions: {}
+              componentRef:
+                name: comp-osft-train
+              dependentTasks:
+              - sdg
+              inputs:
+                parameters:
+                  effective_batch_size:
+                    componentInputParameter: pipelinechannel--effective_batch_size
+                  epochs:
+                    componentInputParameter: pipelinechannel--epochs
+                  learning_rate:
+                    componentInputParameter: pipelinechannel--learning_rate
+                  training_key:
+                    taskOutputParameter:
+                      outputParameterKey: training_key
+                      producerTask: sdg
+                  unfreeze_rank_ratio:
+                    componentInputParameter: pipelinechannel--unfreeze_rank_ratio
+              taskInfo:
+                name: osft-train
             sdg:
               cachingOptions: {}
               componentRef:
                 name: comp-sdg
+              inputs:
+                parameters:
+                  dataset_s3_key:
+                    componentInputParameter: pipelinechannel--dataset_s3_key
               taskInfo:
                 name: sdg
         inputDefinitions:
           parameters:
+            pipelinechannel--dataset_s3_key:
+              parameterType: STRING
             pipelinechannel--effective_batch_size:
               parameterType: NUMBER_INTEGER
             pipelinechannel--epochs:
@@ -115,6 +148,8 @@ spec:
               defaultValue: '1.0e-4'
               isOptional: true
               parameterType: STRING
+            training_key:
+              parameterType: STRING
             unfreeze_rank_ratio:
               defaultValue: '0.25'
               isOptional: true
@@ -129,6 +164,14 @@ spec:
                 schemaVersion: 0.0.1
       comp-sdg:
         executorLabel: exec-sdg
+        inputDefinitions:
+          parameters:
+            dataset_s3_key:
+              parameterType: STRING
+        outputDefinitions:
+          parameters:
+            training_key:
+              parameterType: STRING
     deploymentSpec:
       executors:
         exec-eval-endpoints-down:
@@ -136,6 +179,9 @@ spec:
             args:
             - --run-id
             - $(NOKA_PIPELINE_RUN_ID)
+            - --cleanup-trainer
+            - --development-dataset
+            - '{{$.inputs.parameters[''dataset_s3_key'']}}'
             command:
             - python
             - -m
@@ -258,7 +304,7 @@ spec:
             - --bucket
             - noka-artifacts
             - --train-data-s3-key
-            - sdg/sdg_output.jsonl
+            - '{{$.inputs.parameters[''training_key'']}}'
             - --checkpoint-s3-prefix
             - checkpoints
             - --unfreeze-rank-ratio
@@ -270,7 +316,7 @@ spec:
             - --learning-rate
             - '{{$.inputs.parameters[''learning_rate'']}}'
             - --resources-json
-            - '{"requests": {"cpu": "8", "memory": "48Gi", "nvidia.com/gpu": "1"},
+            - '{"requests": {"cpu": "7", "memory": "48Gi", "nvidia.com/gpu": "1"},
               "limits": {"cpu": "8", "memory": "64Gi", "nvidia.com/gpu": "1"}}'
             command:
             - python
@@ -314,6 +360,13 @@ spec:
             image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
         exec-sdg:
           container:
+            args:
+            - --reuse-key
+            - '{{$.inputs.parameters[''dataset_s3_key'']}}'
+            - --output-key-path
+            - '{{$.outputs.parameters[''training_key''].output_file}}'
+            - --generated-key
+            - sdg/sdg_output.jsonl
             command:
             - python
             - -m
@@ -347,6 +400,10 @@ spec:
               name: comp-eval-endpoints-down
             dependentTasks:
             - exit-handler-1
+            inputs:
+              parameters:
+                dataset_s3_key:
+                  componentInputParameter: dataset_s3_key
             taskInfo:
               name: eval-endpoints-down
             triggerPolicy:
@@ -356,6 +413,8 @@ spec:
               name: comp-exit-handler-1
             inputs:
               parameters:
+                pipelinechannel--dataset_s3_key:
+                  componentInputParameter: dataset_s3_key
                 pipelinechannel--effective_batch_size:
                   componentInputParameter: effective_batch_size
                 pipelinechannel--epochs:
@@ -368,6 +427,10 @@ spec:
               name: exit-handler-1
       inputDefinitions:
         parameters:
+          dataset_s3_key:
+            defaultValue: ''
+            isOptional: true
+            parameterType: STRING
           effective_batch_size:
             defaultValue: 32.0
             isOptional: true
