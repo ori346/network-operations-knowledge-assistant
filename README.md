@@ -165,8 +165,8 @@ git clone https://github.com/rh-ai-quickstart/network-operations-knowledge-assis
 cd network-operations-knowledge-assistant
 
 cp .env.example .env
-# For a private build, set IMAGE_REGISTRY in .env before sourcing it.
-set -a; . ./.env; set +a
+# For a private build, set IMAGE_REGISTRY in .env — no sourcing needed:
+# the Makefile loads .env automatically and exports what deploy needs.
 ```
 
 The `.env` file also holds optional settings such as `NAMESPACE`, `SERVING_DEVICE`, and `HF_TOKEN`.
@@ -397,7 +397,7 @@ User-facing configuration lives in `.env` (see `.env.example`) and is picked up 
 | `S4_ENDPOINT` / `S4_SECURE` | bootstrap/seed | Object-store endpoint and TLS flag |
 | `S4_ACCESS_KEY` / `S4_SECRET_KEY` | bootstrap/seed | Object-store credentials |
 | `S4_BUCKET` | bootstrap/seed | Bucket for corpus and artifacts (default `noka-artifacts`) |
-| `OGX_WAIT_SECONDS` | seed | Seconds to wait for OGX health before seeding (default 900) |
+| `OGX_WAIT_SECONDS` | seed | Seconds to wait for OGX health before seeding (chart: `corpus.ogxWaitSeconds`, default 900) |
 | `MLFLOW_TRACKING_URI` | jobs | Platform MLflow tracking URL (in-cluster, set by Helm) |
 | `HELM_SET` | Makefile | Extra `helm` flags for the deploy (e.g. `--set serving.cpu.modelUrl=...` to seed the registry on a fresh cluster) |
 | `MODEL_PATH` / `MODEL_URL` | llama-server | GGUF location on the shared volume, or download URL when absent |
