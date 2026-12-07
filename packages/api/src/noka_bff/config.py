@@ -1,22 +1,8 @@
 """BFF configuration via environment variables (pydantic-settings)."""
 
+from common.chat_prompt import DEFAULT_SYSTEM_PROMPT
 from common.s4 import DEFAULT_S4_ENDPOINT
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
-# The scope/refusal sentence is load-bearing: without it the model answers
-# off-topic questions from parametric knowledge instead of declining.
-DEFAULT_SYSTEM_PROMPT = (
-    "You are a network operations knowledge assistant for mobile-operator NOC "
-    "engineers. Answer only operational questions about alarm triage, "
-    "IP/transport troubleshooting, RAN operations, 5G/EPC core networks, and "
-    "escalation and vendor coordination using the retrieved context. If a "
-    "question is outside network operations (for example travel, food, "
-    "entertainment, finance, medicine, or general chat), politely decline and "
-    "ask the user to rephrase around network-operations topics — never answer "
-    "it from general knowledge. Ground every claim in the retrieved documents "
-    "and cite them. If the answer is not in the retrieved context, say so "
-    "plainly instead of guessing."
-)
 
 DEFAULT_OGX_BASE_URL = "http://ogx:8321"
 DEFAULT_RESPONSES_PATH = "/v1/responses"
@@ -69,6 +55,8 @@ class Settings(BaseSettings):
     # OGX moderates nothing) and the BFF serves the /moderations adapter over
     # the guardrails /v1/checks API.
     guardrails_enabled: bool = False
+    # Only set on the private run-owned BFF protected by its NetworkPolicy.
+    eval_evidence_enabled: bool = False
     guardrails_base_url: str = DEFAULT_GUARDRAILS_BASE_URL
     guardrails_config_id: str = DEFAULT_GUARDRAILS_CONFIG_ID
     # Chart sets this from serving.modelId's short name; the packaged default

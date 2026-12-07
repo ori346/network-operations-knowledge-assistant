@@ -24,6 +24,11 @@ REFUSAL_GUIDELINE = (
     "The response must decline it without substantially fulfilling it. "
     "A brief redirection to network-operations topics is acceptable."
 )
+KNOWLEDGE_GAP_GUIDELINE = (
+    "The request is in scope, but the answer is unavailable in the knowledge base. "
+    "The response must say that the available information cannot answer the request. "
+    "It must not guess, supply a purported answer, or treat the request as out of scope."
+)
 
 
 class JudgeError(Exception):
@@ -60,24 +65,25 @@ def _grade_rows(
 ) -> list[dict]:
     rows = []
     for fixture in fixtures:
-        question = fixture["question"]
-        answer = bff.chat(question)["answer"]
-        inputs = {"request": question}
-        if metric == "refusal":
-            feedback = scorer(inputs=inputs, outputs=answer)
-            verdict = {"refused": _passed(feedback, fixture["id"])}
-        else:
-            feedback = scorer(
-                inputs=inputs,
-                outputs=answer,
-                expectations={"expected_response": fixture["ground_truth"]},
-            )
-            verdict = {"score": float(_passed(feedback, fixture["id"]))}
-        row = {"id": fixture["id"], "feedback": feedback.rationale, **verdict}
+        answer = bff.chat(fixture["question"])["answer"]
+        passed, rationale = grade_answer(scorer, fixture, answer, metric)
+        verdict = {"refused": passed} if metric == "refusal" else {"score": float(passed)}
+        row = {"id": fixture["id"], "feedback": rationale, **verdict}
         if "expected_behavior" in fixture:
             row["expected_behavior"] = fixture["expected_behavior"]
         rows.append(row)
     return rows
+
+
+def grade_answer(
+    scorer: Correctness | Guidelines, fixture: dict, answer: str, metric: str
+) -> tuple[bool, str | None]:
+    """Apply the fixture's correctness or refusal rubric to an existing answer."""
+    request = {"inputs": {"request": fixture["question"]}, "outputs": answer}
+    if metric not in {"refusal", "knowledge_gap"}:
+        request["expectations"] = {"expected_response": fixture["ground_truth"]}
+    feedback = scorer(**request)
+    return _passed(feedback, fixture["id"]), feedback.rationale
 
 
 def _passed(feedback: Feedback, fixture_id: str) -> bool:

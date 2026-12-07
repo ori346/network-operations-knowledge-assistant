@@ -20,10 +20,12 @@ EVENT_ERROR = "error"
 SSE_DATA_PREFIX = "data: "
 SSE_DONE_SENTINEL = "data: [DONE]"
 FILE_SEARCH_TOOL_TYPE = "file_search"
+FILE_SEARCH_CALL_TYPE = "file_search_call"
 # Ask /v1/responses to return the retrieved passages (file_id, filename,
 # score, text) on the completed response — annotations alone omit the
 # relevance score and usually the quote.
 FILE_SEARCH_RESULTS_INCLUDE = "file_search_call.results"
+EVENT_RETRIEVED_CONTEXTS = "retrieved_contexts"
 VECTOR_STORES_PATH = "/v1/vector_stores"
 VECTOR_STORE_LIST_PAGE_SIZE = 100
 UUID_MARKER_START = "<|"
@@ -143,7 +145,9 @@ class OgxClient:
             body["guardrails"] = True
         return body
 
-    async def stream_chat(self, messages: list[dict]) -> AsyncGenerator[dict, None]:
+    async def stream_chat(
+        self, messages: list[dict], *, include_eval_evidence: bool = False
+    ) -> AsyncGenerator[dict, None]:
         """Yield parsed events from OGX ``/v1/responses``.
 
         Yields ``{"type": "delta", "text": ...}`` for token deltas and
@@ -154,6 +158,8 @@ class OgxClient:
             vector_store_id = await self.resolve_vector_store_id()
         except (OgxUnavailableError, httpx.HTTPError):
             vector_store_id = None
+        if include_eval_evidence and not vector_store_id:
+            raise OgxUnavailableError("OGX vector store is unavailable for evaluation")
         try:
             async with self._client.stream(
                 "POST",
@@ -163,7 +169,7 @@ class OgxClient:
             ) as response:
                 if response.status_code != httpx.codes.OK:
                     raise OgxUnavailableError(f"OGX responded HTTP {response.status_code}")
-                async with aclosing(self._parse_sse(response)) as events:
+                async with aclosing(self._parse_sse(response, include_eval_evidence)) as events:
                     async for event in events:
                         yield event
         except httpx.HTTPError as error:
@@ -171,7 +177,9 @@ class OgxClient:
         except (ValueError, AttributeError, TypeError) as error:
             raise OgxUnavailableError("OGX returned an invalid response stream") from error
 
-    async def _parse_sse(self, response: httpx.Response) -> AsyncGenerator[dict, None]:
+    async def _parse_sse(
+        self, response: httpx.Response, include_eval_evidence: bool = False
+    ) -> AsyncGenerator[dict, None]:
         pending_text = ""
         # Cited file_id -> [n] anchor number, in order of first appearance.
         # Per-stream state, so concurrent chats number anchors independently.
@@ -197,6 +205,11 @@ class OgxClient:
                 citations = extract_citations(completed, list(anchors))
                 if citations:
                     yield {"type": "citations", "citations": citations}
+                if include_eval_evidence:
+                    yield {
+                        "type": EVENT_RETRIEVED_CONTEXTS,
+                        "contexts": _retrieved_contexts(completed),
+                    }
                 if self._settings.guardrails_enabled:
                     return
             elif event_type == EVENT_RESPONSE_INCOMPLETE and self._settings.guardrails_enabled:
@@ -300,6 +313,25 @@ def _validate_completed_response(response: object) -> None:
         raise OgxUnavailableError("OGX returned an invalid completion")
 
 
+def _retrieved_contexts(completion: dict) -> list[str]:
+    output = completion.get("output")
+    if not output:
+        raise OgxUnavailableError("OGX completion is missing retrieval evidence")
+    contexts: list[str] = []
+    for response_item in output:
+        if response_item.get("type") != FILE_SEARCH_CALL_TYPE:
+            continue
+        results = response_item.get("results")
+        if response_item.get("status", "completed") != "completed" or not isinstance(results, list):
+            raise OgxUnavailableError("OGX file search did not return completed evidence")
+        for passage in results:
+            text = passage.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise OgxUnavailableError("OGX returned an invalid retrieved passage")
+            contexts.append(text)
+    return contexts
+
+
 def extract_citations(response: dict, marker_ids: list[str] | None = None) -> list[dict]:
     """Pull file_citation annotations out of a completed Responses payload.
 
@@ -340,7 +372,7 @@ def _passages_by_file_id(response: dict) -> dict[str, dict]:
     """Index file_search_call results by file_id (first result per file)."""
     passages: dict[str, dict] = {}
     for item in response.get("output", []):
-        if item.get("type") != "file_search_call":
+        if item.get("type") != FILE_SEARCH_CALL_TYPE:
             continue
         for result in item.get("results") or []:
             file_id = result.get("file_id")

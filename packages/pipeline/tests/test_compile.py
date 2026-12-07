@@ -115,8 +115,8 @@ def test_config_from_real_chart_values(values):
     assert config.name == "noka-fine-tuning"
     assert config.step_timeouts == StepTimeouts()
     assert config.endpoints_wait_seconds == 1800.0
-    assert config.judge_correctness_threshold == "0.75"
-    assert config.judge_refusal_threshold == "0.9"
+    assert not config.ragas_judge_url
+    assert not config.ragas_judge_model
 
 
 def test_embedding_model_follows_the_provider():
@@ -142,9 +142,7 @@ def test_unknown_embedding_provider_fails_loudly():
 
 
 def test_config_follows_pipelines_knob_overrides():
-    """pipelines.pipelineName/timeouts/evalEndpointsWaitSeconds and the
-    judge thresholds are per-deployment knobs — a values override flows
-    into the config that gets baked."""
+    """Deployment values supply the deadlines and independent judge identity."""
     values = minimal_values(
         pipelines={
             "pipelineName": "acme-fine-tuning",
@@ -157,7 +155,16 @@ def test_config_follows_pipelines_knob_overrides():
             },
             "evalEndpointsWaitSeconds": "900",
         },
-        evals={"job": {"judge": {"correctnessThreshold": "0.6", "refusalThreshold": ""}}},
+        evals={
+            "job": {
+                "judge": {
+                    "url": "https://judge.example/v1",
+                    "model": "independent-judge",
+                    "revision": "pinned-judge-revision",
+                    "keySecret": "judge-auth",
+                }
+            },
+        },
     )
 
     config = config_from_values(values)
@@ -167,9 +174,10 @@ def test_config_follows_pipelines_knob_overrides():
         sdg=60, train=120, evals=180, endpoints=240, promote=300
     )
     assert config.endpoints_wait_seconds == 900.0
-    assert config.judge_correctness_threshold == "0.6"
-    # Empty threshold = gate packaged default (env stays unset).
-    assert config.judge_refusal_threshold is None
+    assert config.ragas_judge_url == "https://judge.example/v1"
+    assert config.ragas_judge_model == "independent-judge"
+    assert config.judge_revision == "pinned-judge-revision"
+    assert config.judge_key_secret == "judge-auth"
 
 
 def test_config_defaults_pipelines_knobs_when_values_omit_them():
@@ -180,14 +188,14 @@ def test_config_defaults_pipelines_knobs_when_values_omit_them():
     assert config.name == PIPELINE_NAME
     assert config.step_timeouts == StepTimeouts()
     assert config.endpoints_wait_seconds == 1800.0
-    assert config.judge_correctness_threshold is None
-    assert config.judge_refusal_threshold is None
+    assert not config.ragas_judge_url
+    assert not config.ragas_judge_model
 
 
 def test_checked_in_manifest_matches_a_fresh_compile(values, tmp_path: Path):
     """CI drift guard (APPENG-7150): the checked-in manifest is a build
     artifact of chart/values.yaml, so editing a promoted knob (timeouts,
-    judge thresholds, pipelineName) without `make pipelines-compile`
+    judge identity, pipelineName) without `make pipelines-compile`
     must fail here instead of deploying stale config. The compile is
     deterministic, so byte-equality is exact."""
     assert DEFAULT_OUTPUT.is_file(), (
@@ -204,18 +212,8 @@ def test_checked_in_manifest_matches_a_fresh_compile(values, tmp_path: Path):
     )
 
 
-def test_config_string_coerces_numeric_knob_overrides():
-    """Unquoted YAML numbers and --set overrides (a float threshold, an
-    int wait) must not flow into the baked env/args as non-strings."""
-    values = minimal_values(
-        evals={"job": {"judge": {"correctnessThreshold": 0.8, "refusalThreshold": 0.9}}},
-        pipelines={"evalEndpointsWaitSeconds": 900},
-    )
-
-    config = config_from_values(values)
-
-    assert config.judge_correctness_threshold == "0.8"
-    assert config.judge_refusal_threshold == "0.9"
+def test_config_accepts_unquoted_numeric_wait_override():
+    config = config_from_values(minimal_values(pipelines={"evalEndpointsWaitSeconds": 900}))
     assert config.endpoints_wait_seconds == 900.0
 
 
@@ -322,23 +320,22 @@ def test_non_finite_endpoints_wait_fails_loudly(non_finite):
         config_from_values(values)
 
 
-def test_malformed_judge_threshold_fails_at_compile_time():
-    """A typo'd or out-of-range threshold must fail HERE, not from
-    evals-gate after the 4h sdg + 12h train legs (gate.py fails closed
-    at runtime; this moves the failure to where fixing it is free)."""
-    for bad in ("banana", "8", True, float("nan")):
-        values = minimal_values(evals={"job": {"judge": {"correctnessThreshold": bad}}})
-        with pytest.raises(SystemExit, match=r"evals\.job\.judge\.correctnessThreshold"):
-            config_from_values(values)
+@pytest.mark.parametrize("judge", [{"url": "https://judge.example/v1"}, {"model": "judge"}])
+def test_partial_judge_identity_fails_at_compile_time(judge):
+    values = minimal_values(evals={"job": {"judge": judge}})
+    with pytest.raises(
+        SystemExit, match=r"set both evals\.job\.judge\.url and evals\.job\.judge\.model"
+    ):
+        config_from_values(values)
 
 
-def test_zero_judge_threshold_bakes_a_pass_always_gate():
-    """Conscious disposition (APPENG-7158 finding 9): an explicit 0.0 is
-    in the gate's own valid range (gate.py accepts 0.0–1.0) and bakes a
-    pass-always threshold — a visible "disable", unlike the packaged
-    default a null/empty falls back to. Compile mirrors the gate."""
-    values = minimal_values(evals={"job": {"judge": {"refusalThreshold": 0}}})
-    assert config_from_values(values).judge_refusal_threshold == "0"
+def test_conflicting_legacy_and_current_judges_fail_at_compile_time():
+    values = minimal_values(
+        evals={"job": {"judge": {"url": "https://judge.example/v1", "model": "judge"}}},
+        pipelines={"ragasJudge": {"url": "https://old.example/v1", "model": "old"}},
+    )
+    with pytest.raises(SystemExit, match=r"configure one independent judge in evals\.job\.judge"):
+        config_from_values(values)
 
 
 def test_chart_template_guards_the_pipeline_name():
@@ -463,6 +460,51 @@ def test_compile_pipeline_writes_pipeline_and_version(tmp_path: Path):
     assert "sentence-transformers/org/test-embed" in compiled
     assert "http://independent-judge/v1" in compiled
     assert "judge-model" in compiled
+
+
+@pytest.fixture
+def comparison_version(tmp_path: Path) -> dict:
+    values = minimal_values(
+        evals={
+            "job": {
+                "judge": {
+                    "url": "https://judge.example/v1",
+                    "model": "independent-judge",
+                    "revision": "judge-revision",
+                    "keySecret": "judge-auth",
+                    "correctnessThreshold": 0,
+                    "refusalThreshold": 0,
+                }
+            }
+        },
+    )
+    path = tmp_path / "manifest.yaml"
+    compile_pipeline(config_from_values(values), values, output=path)
+    return list(yaml.safe_load_all(path.read_text(encoding="utf-8")))[1]["spec"]
+
+
+def test_comparison_uses_independent_judge_and_fixed_gate(comparison_version):
+    spec = comparison_version["pipelineSpec"]
+    executors = spec["deploymentSpec"]["executors"]
+    score = executors["exec-eval-score"]["container"]
+    environment = {entry["name"]: entry.get("value") for entry in score["env"]}
+    assert environment["EVAL_JUDGE_URL"] == "https://judge.example/v1"
+    assert environment["EVAL_JUDGE_MODEL"] == "independent-judge"
+    assert environment["EVAL_JUDGE_REVISION"] == "judge-revision"
+    platform = comparison_version["platformSpec"]["platforms"]["kubernetes"]["deploymentSpec"]
+    judge_secrets = platform["executors"]["exec-eval-score"]["secretAsEnv"]
+    assert any(
+        secret["secretName"] == "judge-auth"
+        and {"envVar": "EVAL_JUDGE_API_KEY", "secretKey": "EVAL_JUDGE_API_KEY"}
+        in secret["keyToEnv"]
+        for secret in judge_secrets
+    )
+    serialized = yaml.safe_dump(spec)
+    assert "noka-tuned-llm" not in serialized
+    assert "EVAL_JUDGE_CORRECTNESS_THRESHOLD" not in serialized
+    assert "EVAL_JUDGE_REFUSAL_THRESHOLD" not in serialized
+    assert "--comparison-dir" in executors["exec-eval-gate"]["container"]["args"]
+    assert "--require-comparison" in executors["exec-promote"]["container"]["args"]
 
 
 def test_compile_pipeline_bakes_a_custom_pipeline_name(tmp_path: Path):

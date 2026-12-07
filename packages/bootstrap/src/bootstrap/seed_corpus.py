@@ -223,9 +223,17 @@ def _completed_filenames(store_files: list[dict]) -> set[str]:
     }
 
 
-def _find_or_create_store(ogx: OgxClient, name: str) -> str:
-    embedding_model = os.environ.get("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
-    embedding_dimension = _embedding_dimension()
+def _find_or_create_store(
+    ogx: OgxClient,
+    name: str,
+    *,
+    embedding_model: str | None = None,
+    embedding_dimension: int | None = None,
+) -> str:
+    if embedding_model is None:
+        embedding_model = os.environ.get("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
+    if embedding_dimension is None:
+        embedding_dimension = _embedding_dimension()
     for store in ogx.list_vector_stores():
         if store.get("name") == name:
             _check_store_embedding(store, name, embedding_model, embedding_dimension)

@@ -32,7 +32,7 @@ $LM_EVAL_CMD \
   --model local-completions \
   --model_args "base_url=${BASE_URL}/v1/completions,model=${MODEL}" \
   --tasks telecom_qa,oranbench_qa \
-  --include_path tasks \
+  --include_path "${LM_EVAL_TASKS_DIR:-tasks}" \
   --limit "$QUESTIONS_PER_TASK" \
   --output_path "$OUTPUT_DIR" \
   --log_samples

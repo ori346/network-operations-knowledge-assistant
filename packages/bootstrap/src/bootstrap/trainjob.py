@@ -20,6 +20,7 @@ import json
 import logging
 import sys
 import time
+from uuid import UUID
 
 from common.k8s import K8sClient, K8sError
 
@@ -50,6 +51,7 @@ def build_trainjob_manifest(
     learning_rate: str,
     resume_from_checkpoint: str = "",
     resources: dict | None = None,
+    base_revision: str = "",
 ) -> dict:
     """Per-run TrainJob manifest, mirroring templates/osft-trainjob.yaml.
 
@@ -73,6 +75,7 @@ def build_trainjob_manifest(
                 "command": ["python", "-m", "noka_osft.train"],
                 "args": [
                     f"--base-model={base_model}",
+                    *([f"--base-revision={base_revision}"] if base_revision else []),
                     f"--train-data-path=s3://{bucket}/{train_data_s3_key}",
                     "--output-dir=/scratch/output/model",
                     f"--unfreeze-rank-ratio={unfreeze_rank_ratio}",
@@ -188,6 +191,22 @@ def launch_trainjob(
         sleep(poll_interval_seconds)
 
 
+def wait_for_teacher_release(
+    client: K8sClient, run_id: str, training_key: str, timeout_seconds: float
+) -> None:
+    name = f"noka-teacher-released-{UUID(run_id).hex}"
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        acknowledgment = client.get("ConfigMap", name)
+        if acknowledgment:
+            values = acknowledgment.get("data") or {}
+            if (values.get("run_id"), values.get("training_key")) != (run_id, training_key):
+                raise TrainJobError(f"teacher release acknowledgment mismatch: {name}")
+            return
+        time.sleep(min(DEFAULT_POLL_INTERVAL_SECONDS, max(0, deadline - time.monotonic())))
+    raise TrainJobError(f"timed out waiting for teacher release acknowledgment {name}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="launch-trainjob", description="Apply and wait for the pipeline's OSFT TrainJob"
@@ -195,6 +214,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-id", required=True, help="pipeline run id (names the TrainJob)")
     parser.add_argument("--trainer-image", required=True, help="noka-osft-trainer image reference")
     parser.add_argument("--base-model", required=True, help="model being fine-tuned (HF id)")
+    parser.add_argument("--base-revision", default="")
+    parser.add_argument(
+        "--wait-for-teacher-release", default="false", type=str.lower, choices=("true", "false")
+    )
     parser.add_argument("--bucket", required=True, help="S4 bucket for data and checkpoint")
     parser.add_argument("--train-data-s3-key", required=True, help="SDG output key in the bucket")
     parser.add_argument(
@@ -237,8 +260,18 @@ def main(argv: list[str] | None = None) -> int:
             learning_rate=args.learning_rate,
             resume_from_checkpoint=args.resume_from_checkpoint,
             resources=resources,
+            base_revision=args.base_revision,
         )
-        launch_trainjob(K8sClient(), manifest, args.timeout_seconds)
+        client = K8sClient()
+        started = time.monotonic()
+        if args.wait_for_teacher_release == "true":
+            wait_for_teacher_release(
+                client, args.run_id, args.train_data_s3_key, args.timeout_seconds
+            )
+        remaining = args.timeout_seconds - (time.monotonic() - started)
+        if remaining <= 0:
+            raise TrainJobError("training deadline expired before TrainJob launch")
+        launch_trainjob(client, manifest, remaining)
     except (K8sError, TrainJobError, ValueError) as error:
         print(f"train step failed: {error}", file=sys.stderr)
         return 1

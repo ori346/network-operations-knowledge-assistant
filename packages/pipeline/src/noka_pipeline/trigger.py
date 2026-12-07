@@ -26,6 +26,9 @@ from kfp.client import Client
 from noka_pipeline.compile import DEFAULT_VALUES, load_values, pipeline_name_from_values
 from noka_pipeline.definition import PIPELINE_DISPLAY_NAME
 
+BOOLEAN_PARAMETERS = {"evaluate_reused_dataset", "wait_for_teacher_release"}
+INTEGER_PARAMETERS = {"epochs", "effective_batch_size"}
+
 
 def trigger(host: str, token: str, namespace: str, params: dict, run_name: str) -> dict:
     """Submit one run; returns the run's id and resource references."""
@@ -54,15 +57,20 @@ def trigger(host: str, token: str, namespace: str, params: dict, run_name: str) 
 def parse_params(param_args: list[str]) -> dict:
     """--param epochs=5 --param learning-rate=1e-4 -> pipeline params.
 
-    Integers stay integers (the pipeline declares epochs and
-    effective_batch_size as int); everything else passes as a string.
+    Keep the two boolean inputs and training integer parameters typed.
     """
     params: dict = {}
     for pair in param_args:
         key, separator, value = pair.partition("=")
         if not (key and separator):
             raise SystemExit(f"--param expects key=value, got {pair!r}")
-        params[key.replace("-", "_")] = int(value) if value.isdigit() else value
+        name = key.replace("-", "_")
+        if name in BOOLEAN_PARAMETERS:
+            if value.lower() not in ("true", "false"):
+                raise SystemExit(f"--param {key} expects true or false")
+            params[name] = value.lower() == "true"
+        else:
+            params[name] = int(value) if name in INTEGER_PARAMETERS and value.isdigit() else value
     return params
 
 

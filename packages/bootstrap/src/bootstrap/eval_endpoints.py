@@ -1,411 +1,614 @@
-"""Per-run eval endpoints for the fine-tuning pipeline (APPENG-7105).
-
-The promotion gate must score the TUNED checkpoint, not the deployed base
-model — so before the eval legs run, the pipeline stands up a per-run
-serving path for the checkpoint the TrainJob just produced, and tears it
-down after:
-
-- ``noka-eval-llm-<runId>`` — KServe InferenceService with an initContainer
-  that fetches the raw S4 checkpoint into a shared emptyDir for vLLM to serve.
-- ``noka-tuned-llm`` — FIXED-name bridge Service selecting the
-  InferenceService predictor pods. The shared OGX run-config carries a
-  second, inert ``remote::vllm`` provider (``noka-llm-tuned``) pointing
-  at this name, so the per-run BFF only has to set
-  ``OGX_MODEL=noka-llm-tuned/<id>``: retrieval stays in the shared OGX
-  (against the real corpus vector store — a per-run OGX would have an
-  empty store registry), generation routes to the tuned checkpoint. The
-  fixed name means one fine-tuning eval at a time — the TrainJob already
-  serializes runs on GPU capacity.
-- ``noka-eval-bff-<runId>`` — BFF Deployment + Service pointed at the
-  tuned provider, so the RAGAS leg measures the tuned model's RAG
-  answers, not the deployed base model's.
-
-``up`` applies the objects and waits for readiness; ``down`` deletes
-them (tolerating already-gone). The eval legs and the judge (base
-endpoint) are wired by the pipeline definition, not here.
-"""
+"""Create, verify, and tear down private W-03 evaluation serving phases."""
 
 import argparse
+import hashlib
 import json
 import logging
+import os
+import re
 import sys
 import time
+import uuid
+from math import isfinite
+from pathlib import Path
 
+import requests
+from botocore.exceptions import BotoCoreError, ClientError
 from common.k8s import K8sClient, K8sError
+from common.s4 import DEFAULT_BUCKET, DEFAULT_S4_ENDPOINT, S4Settings, parse_s3_uri, s4_client
 
-from bootstrap.trainjob import clean_up_active_trainjob
+from bootstrap.eval_manifests import (
+    BFF_PORT,
+    HTTP_PORT,
+    OGX_CONFIG_KEY,
+    OGX_PORT,
+    PHASE_LABEL,
+    POSTGRES_PORT,
+    PREDICTOR_ROLES,
+    RUN_LABEL,
+    RUNNER_LABEL,
+    VLLM_PORT,
+    EvalRun,
+    PredictorProfile,
+    bff_deployment,
+    config_map,
+    database_deployment,
+    env,
+    network_policy,
+    ogx_deployment,
+    predictor_manifest,
+    secret_env,
+    service,
+)
+from bootstrap.ogx import OgxClient, OgxError
 
 logger = logging.getLogger(__name__)
-
-# Fixed names the shared OGX provider URL and the eval legs target.
-BRIDGE_SERVICE_NAME = "noka-tuned-llm"
-OGX_TUNED_PROVIDER_PREFIX = "noka-llm-tuned"
-CHECKPOINT_DIR = "/model"
-VLLM_PORT = 8080
-# KServe adds a predictor suffix and the namespace to the hostname.
-EVAL_LLM_RUN_ID_LENGTH = 16
-DEFAULT_POLL_INTERVAL_SECONDS = 15.0
-DEFAULT_WAIT_SECONDS = 1800.0
-DEFAULT_KSERVE_DEPLOYMENT_MODE = "RawDeployment"
-KSERVE_DEPLOYMENT_MODES = (DEFAULT_KSERVE_DEPLOYMENT_MODE, "Standard")
-# vLLM args after --model/--served-model-name when the caller passes none:
-# the chart's llm-service gpt-oss-20b defaults (minus the PVC download-dir).
-# Model-specific — --tool-call-parser openai is gpt-oss only, so another
-# base model passes its own args.
-DEFAULT_VLLM_ARGS = [
-    "--tool-call-parser",
-    "openai",
-    "--enable-auto-tool-choice",
-    "--max-model-len",
-    "8192",
-]
+DEFAULT_WAIT_SECONDS = 1800
+POLL_SECONDS = 5
+HTTP_TIMEOUT_SECONDS = 10
+PROBE_READ_TIMEOUT_SECONDS = 30
+RAG_STORE_DEFAULT = "noc-corpus"
+RAG_ROLES = {"bff": BFF_PORT, "ogx": OGX_PORT, "db": POSTGRES_PORT}
+MANIFEST_ANNOTATION = "noka.io/eval-manifest-sha256"
+JOBSET_LABEL = "jobset.sigs.k8s.io/jobset-name"
+RUN_CONFIG_DEFAULT = "ogx-run-config"
+KUBERNETES_REVISION = "deployment.kubernetes.io/revision"
+KSERVE_MODES = ("Standard", "RawDeployment")
+SHA256_PATTERN = re.compile(r"[a-f0-9]{64}")
+REVISION_PATTERN = re.compile(r"[a-f0-9]{40}")
+CONFIGURE_PGVECTOR_SQL = "CREATE EXTENSION IF NOT EXISTS vector;"
 
 
 class EvalEndpointError(Exception):
-    """Eval endpoint setup or teardown failed."""
+    """Evaluation resource creation, readiness or teardown failed."""
 
 
-def eval_llm_name(run_id: str) -> str:
-    short_run_id = run_id.replace("-", "")[:EVAL_LLM_RUN_ID_LENGTH]
-    return f"noka-eval-llm-{short_run_id}"
+def _manifest_object(path: str, run: EvalRun) -> dict:
+    manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        raise ValueError(f"invalid artifact schema: {Path(path).name}")
+    if manifest.get("run_id") != run.run_id:
+        raise ValueError(f"artifact belongs to a different run: {Path(path).name}")
+    return manifest
 
 
-def eval_bff_name(run_id: str) -> str:
-    return f"noka-eval-bff-{run_id}"
+def _load_candidate(args: argparse.Namespace, run: EvalRun, inputs: dict) -> dict | None:
+    if args.phase == "base":
+        return None
+    candidate = _manifest_object(args.candidate, run)
+    if any(candidate[field] != inputs[field] for field in ("base_model", "base_revision")):
+        raise ValueError("candidate base provenance differs from frozen inputs")
+    parse_s3_uri(candidate["raw_uri"])
+    if not SHA256_PATTERN.fullmatch(candidate["manifest_sha256"]):
+        raise ValueError("invalid candidate manifest digest")
+    return candidate
 
 
-def build_inference_service(
-    run_id: str,
-    bootstrap_image: str,
-    vllm_image: str,
-    base_model: str,
-    checkpoint_s3_uri: str,
-    bucket: str,
-    vllm_args: list[str] | None = None,
-    resources: dict | None = None,
-    tolerations: list | None = None,
-    deployment_mode: str = DEFAULT_KSERVE_DEPLOYMENT_MODE,
-) -> dict:
-    """Per-run vLLM InferenceService serving the tuned checkpoint from S4.
-
-    The bridge Service selects predictor pods labeled
-    ``app: isvc.<name>-predictor``.
-    """
-    name = eval_llm_name(run_id)
-    checkpoint_mounts = [{"name": "model", "mountPath": CHECKPOINT_DIR}]
+def _record(run: EvalRun, phase: str, inputs: dict, candidate: dict | None) -> dict:
     return {
-        "apiVersion": "serving.kserve.io/v1beta1",
-        "kind": "InferenceService",
-        "metadata": {
-            "name": name,
-            "labels": {"app": name, "noka-pipeline-run": run_id},
-            "annotations": {"serving.kserve.io/deploymentMode": deployment_mode},
-        },
-        "spec": {
-            "predictor": {
-                "initContainers": [
-                    {
-                        "name": "fetch-checkpoint",
-                        "image": bootstrap_image,
-                        "imagePullPolicy": "Always",
-                        "command": ["python", "-m", "bootstrap", "fetch-checkpoint"],
-                        "args": [checkpoint_s3_uri, CHECKPOINT_DIR],
-                        "env": _s4_env(bucket),
-                        "volumeMounts": checkpoint_mounts,
-                    }
-                ],
-                "containers": [
-                    {
-                        "name": "kserve-container",
-                        "image": vllm_image,
-                        "command": ["vllm", "serve"],
-                        "ports": [{"containerPort": VLLM_PORT}],
-                        "volumeMounts": checkpoint_mounts,
-                        "env": [{"name": "HOME", "value": "/tmp"}],
-                        "args": [
-                            CHECKPOINT_DIR,
-                            "--served-model-name",
-                            base_model,
-                            "--port",
-                            str(VLLM_PORT),
-                            "--enable-tokenizer-info-endpoint",
-                            *(vllm_args if vllm_args is not None else DEFAULT_VLLM_ARGS),
-                        ],
-                        "readinessProbe": {
-                            "httpGet": {"path": "/health", "port": VLLM_PORT},
-                            "initialDelaySeconds": 120,
-                            "periodSeconds": 10,
-                            "failureThreshold": 60,
-                        },
-                        "resources": resources or {},
-                    }
-                ],
-                "volumes": [{"name": "model", "emptyDir": {}}],
-                **({"tolerations": tolerations} if tolerations else {}),
-            }
-        },
+        "schema_version": 1,
+        "run_id": run.run_id,
+        "phase": phase,
+        "model_url": run.model_url("base" if phase == "base" else "candidate"),
+        "model_name": inputs["base_model"],
+        "bff_url": run.bff_url if phase == "rag" else None,
+        "candidate_manifest_sha256": candidate["manifest_sha256"] if candidate else None,
     }
 
 
-def build_bridge_service(run_id: str) -> dict:
-    """Fixed-name Service bridging the OGX tuned provider to this run's pods.
+def _owns(resource: dict, run: EvalRun, phase: str) -> bool:
+    labels = resource.get("metadata", {}).get("labels", {})
+    return labels.get(RUN_LABEL) == run.run_id and (
+        phase == "trainer" or labels.get(PHASE_LABEL) == phase
+    )
 
-    The shared OGX provider URL is a static ConfigMap value, so it needs
-    a stable Service name; the selector is repointed at each run's
-    predictor pods. One eval at a time (see module docstring).
-    """
-    return {
-        "apiVersion": "v1",
-        "kind": "Service",
-        "metadata": {
-            "name": BRIDGE_SERVICE_NAME,
-            "labels": {"noka-pipeline-managed": "true", "noka-pipeline-run": run_id},
-        },
-        "spec": {
-            "ports": [{"port": 80, "targetPort": VLLM_PORT, "name": "http"}],
-            "selector": {"app": f"isvc.{eval_llm_name(run_id)}-predictor"},
-        },
+
+def _matches_spec(current, desired) -> bool:
+    if current is None and (desired is False or desired in ([], {})):
+        return True
+    if isinstance(desired, dict):
+        return isinstance(current, dict) and all(
+            _matches_spec(current.get(key), value) for key, value in desired.items()
+        )
+    if isinstance(desired, list):
+        if not desired:
+            return current in (None, [])
+        return (
+            isinstance(current, list)
+            and len(current) == len(desired)
+            and all(
+                _matches_spec(current_item, desired_item)
+                for current_item, desired_item in zip(current, desired, strict=True)
+            )
+        )
+    return current == desired
+
+
+def _create_owned(client: K8sClient, manifest: dict, run: EvalRun, phase: str) -> None:
+    kind, name = manifest["kind"], manifest["metadata"]["name"]
+    digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+    metadata = manifest["metadata"]
+    annotations = {**metadata.get("annotations", {}), MANIFEST_ANNOTATION: digest}
+    manifest = {**manifest, "metadata": {**metadata, "annotations": annotations}}
+    current = client.get(kind, name) or client.create(manifest) or client.get(kind, name)
+    if not current or not _owns(current, run, phase):
+        raise EvalEndpointError(f"{kind} {name} is not owned by this evaluation run")
+    if current["metadata"].get("deletionTimestamp") or not _matches_spec(current, manifest):
+        raise EvalEndpointError(f"{kind} {name} is being deleted or differs from the run manifest")
+    logger.info("ready manifest: %s %s", kind, name)
+
+
+def _create_all(client: K8sClient, manifests: list[dict], run: EvalRun, phase: str) -> None:
+    for manifest in manifests:
+        _create_owned(client, manifest, run, phase)
+
+
+def _wait(predicate, deadline: float, label: str) -> None:
+    while not predicate():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise EvalEndpointError(f"timed out waiting for {label}")
+        time.sleep(min(POLL_SECONDS, remaining))
+
+
+def _owned_by(resource: dict, kind: str, owner: dict) -> dict | None:
+    owner_meta = owner["metadata"]
+    return next(
+        (
+            reference
+            for reference in resource["metadata"].get("ownerReferences", [])
+            if reference["kind"] == kind
+            and reference["name"] == owner_meta["name"]
+            and reference["uid"] == owner_meta["uid"]
+            and reference.get("controller")
+        ),
+        None,
+    )
+
+
+def _belongs_to_deployment(pod: dict, deployment: dict, client: K8sClient) -> bool:
+    pod_owner = next(
+        (
+            ref
+            for ref in pod["metadata"].get("ownerReferences", [])
+            if ref["kind"] == "ReplicaSet" and ref.get("controller")
+        ),
+        None,
+    )
+    if pod_owner is None:
+        return False
+    replica = client.get("ReplicaSet", pod_owner["name"])
+    if not replica or replica["metadata"]["uid"] != pod_owner["uid"]:
+        return False
+    revision = deployment["metadata"].get("annotations", {}).get(KUBERNETES_REVISION)
+    return (
+        bool(_owned_by(replica, "Deployment", deployment))
+        and bool(revision)
+        and replica["metadata"].get("annotations", {}).get(KUBERNETES_REVISION) == revision
+    )
+
+
+def _ready_service_pods(client: K8sClient, service_name: str) -> list[dict]:
+    slices = client.list(
+        "EndpointSlice", label_selector=f"kubernetes.io/service-name={service_name}"
+    )
+    ready_pods = []
+    for endpoint_slice in slices:
+        for endpoint in endpoint_slice.get("endpoints", []):
+            conditions = endpoint.get("conditions", {})
+            if conditions.get("ready") is not True or conditions.get("terminating"):
+                continue
+            ref = endpoint.get("targetRef", {})
+            if (
+                ref.get("kind") != "Pod"
+                or ref.get("namespace", client.namespace) != client.namespace
+            ):
+                raise EvalEndpointError(f"{service_name} has a ready target outside its workload")
+            pod = client.get("Pod", ref["name"])
+            if not pod or pod["metadata"]["uid"] != ref.get("uid"):
+                return []
+            ready_pods.append(pod)
+    return ready_pods
+
+
+def _serves_model(url: str, model_name: str) -> bool:
+    try:
+        health = requests.get(f"{url}/health", timeout=HTTP_TIMEOUT_SECONDS, allow_redirects=False)
+        models = requests.get(
+            f"{url}/v1/models", timeout=HTTP_TIMEOUT_SECONDS, allow_redirects=False
+        )
+    except requests.RequestException:
+        return False
+    return (
+        health.status_code == 200
+        and models.status_code == 200
+        and any(model["id"] == model_name for model in models.json().get("data", []))
+    )
+
+
+def _predictor_ready(client: K8sClient, run: EvalRun, phase: str, model_name: str) -> bool:
+    isvc = client.get("InferenceService", run.predictor(phase))
+    if not isvc or not any(
+        condition.get("type") == "Ready" and condition.get("status") == "True"
+        for condition in isvc.get("status", {}).get("conditions", [])
+    ):
+        return False
+    controller = client.get("Deployment", f"{run.predictor(phase)}-predictor")
+    if not controller or not _owned_by(controller, "InferenceService", isvc):
+        return False
+    ready = _ready_service_pods(client, run.name(PREDICTOR_ROLES[phase] + "-svc"))
+    if not ready:
+        return False
+    if any(not _belongs_to_deployment(pod, controller, client) for pod in ready):
+        raise EvalEndpointError(
+            f"{phase} serving endpoint does not belong to the current predictor"
+        )
+    return _serves_model(run.model_url(phase), model_name)
+
+
+def _predictor_profile(args: argparse.Namespace, phase: str) -> PredictorProfile:
+    candidate_resources = json.loads(args.candidate_resources_json or "{}")
+    resources = json.loads(args.resources_json)
+    if phase == "candidate" and candidate_resources:
+        resources = candidate_resources
+    quantities = {
+        budget: {name: str(value) for name, value in entries.items()}
+        for budget, entries in resources.items()
     }
+    return PredictorProfile(
+        image=args.vllm_image,
+        bootstrap_image=args.bootstrap_image,
+        resources=quantities,
+        node_selector=json.loads(args.node_selector_json),
+        tolerations=json.loads(args.tolerations_json),
+        vllm_args=json.loads(args.vllm_args_json),
+        kserve_mode=args.kserve_deployment_mode,
+        hf_token_secret=args.hf_token_secret,
+        s4_env=[
+            env("S4_ENDPOINT", os.environ.get("S4_ENDPOINT", DEFAULT_S4_ENDPOINT)),
+            env("S4_SECURE", os.environ.get("S4_SECURE", "false")),
+            env("S4_BUCKET", args.bucket),
+            secret_env("S4_ACCESS_KEY", "s4-credentials", "AWS_ACCESS_KEY_ID"),
+            secret_env("S4_SECRET_KEY", "s4-credentials", "AWS_SECRET_ACCESS_KEY"),
+        ],
+    )
 
 
-def build_bff_deployment(
-    run_id: str,
-    bff_image: str,
-    base_model: str,
-    vector_store_name: str,
-) -> dict:
-    """Per-run BFF pointed at the tuned OGX provider (shared OGX, shared store)."""
-    name = eval_bff_name(run_id)
-    return {
-        "apiVersion": "apps/v1",
-        "kind": "Deployment",
-        "metadata": {"name": name, "labels": {"app": name, "noka-pipeline-run": run_id}},
-        "spec": {
-            "replicas": 1,
-            "selector": {"matchLabels": {"app": name}},
-            "template": {
-                "metadata": {"labels": {"app": name, "noka-pipeline-run": run_id}},
-                "spec": {
-                    "containers": [
-                        {
-                            "name": "bff",
-                            "image": bff_image,
-                            "imagePullPolicy": "Always",
-                            "ports": [{"containerPort": 8000, "protocol": "TCP"}],
-                            "env": [
-                                {"name": "OGX_BASE_URL", "value": "http://ogx-ai:8321"},
-                                {
-                                    "name": "OGX_MODEL",
-                                    "value": f"{OGX_TUNED_PROVIDER_PREFIX}/{base_model}",
-                                },
-                                {
-                                    "name": "OGX_VECTOR_STORE_NAME",
-                                    "value": vector_store_name,
-                                },
-                                {
-                                    "name": "MODEL_HEALTH_URL",
-                                    "value": f"http://{BRIDGE_SERVICE_NAME}/health",
-                                },
-                                {"name": "MODEL_TIMEOUT_SECONDS", "value": "300"},
-                                {"name": "S4_HEALTH_URL", "value": "http://s4:7480"},
-                            ],
-                            "readinessProbe": {
-                                "httpGet": {"path": "/ready", "port": 8000},
-                                "initialDelaySeconds": 5,
-                                "periodSeconds": 10,
-                            },
-                            "livenessProbe": {
-                                "httpGet": {"path": "/health", "port": 8000},
-                                "initialDelaySeconds": 10,
-                                "periodSeconds": 30,
-                            },
-                        }
-                    ]
-                },
-            },
-        },
+def _up_predictor(
+    client: K8sClient,
+    run: EvalRun,
+    args: argparse.Namespace,
+    inputs: dict,
+    candidate: dict | None,
+    deadline: float,
+) -> None:
+    phase = args.phase
+    labels = run.labels(phase)
+    selector = run.predictor_selector(phase)
+    svc_name = run.name(PREDICTOR_ROLES[phase] + "-svc")
+    peers = [{RUNNER_LABEL: run.run_id}]
+    if phase == "candidate":
+        peers += [{"app": run.name(role)} for role in ("ogx", "bff")]
+    manifests = [
+        network_policy(svc_name, labels, selector, VLLM_PORT, peers),
+        service(svc_name, labels, selector, HTTP_PORT, VLLM_PORT),
+        predictor_manifest(run, phase, inputs, candidate, _predictor_profile(args, phase)),
+    ]
+    _create_all(client, manifests, run, phase)
+    _wait(lambda: _predictor_ready(client, run, phase, inputs["base_model"]), deadline, phase)
+
+
+def _rag_network(run: EvalRun, role: str, port: int) -> list[dict]:
+    peers = {
+        "db": [{"app": run.name("ogx")}],
+        "ogx": [{"app": run.name("bff")}, {RUNNER_LABEL: run.run_id}],
+        "bff": [{"app": run.name("ogx")}, {RUNNER_LABEL: run.run_id}],
     }
-
-
-def build_bff_service(run_id: str) -> dict:
-    name = eval_bff_name(run_id)
-    return {
-        "apiVersion": "v1",
-        "kind": "Service",
-        "metadata": {"name": name, "labels": {"app": name, "noka-pipeline-run": run_id}},
-        "spec": {
-            "type": "ClusterIP",
-            "ports": [{"port": 8000, "targetPort": 8000, "protocol": "TCP", "name": "http"}],
-            "selector": {"app": name},
-        },
-    }
-
-
-def _s4_env(bucket: str) -> list[dict]:
-    """S4 client env from the shared s4-credentials Secret (noka.s4Env shape)."""
+    name = run.name(role)
+    selector = {"app": name}
+    labels = run.labels("candidate")
     return [
-        {"name": "S4_ENDPOINT", "value": "http://s4:7480"},
-        {"name": "S4_SECURE", "value": "false"},
-        {"name": "S4_BUCKET", "value": bucket},
-        {
-            "name": "S4_ACCESS_KEY",
-            "valueFrom": {"secretKeyRef": {"name": "s4-credentials", "key": "AWS_ACCESS_KEY_ID"}},
-        },
-        {
-            "name": "S4_SECRET_KEY",
-            "valueFrom": {
-                "secretKeyRef": {"name": "s4-credentials", "key": "AWS_SECRET_ACCESS_KEY"}
-            },
-        },
+        network_policy(name, labels, selector, port, peers[role]),
+        service(name, labels, selector, port, port),
     ]
 
 
-def bring_up(
+def _probe_rag(url: str, query: str, deadline: float) -> bool:
+    request_id = str(uuid.uuid4())
+    headers = {"X-NOKA-Eval-Request-ID": request_id}
+    with requests.post(
+        url + "/api/chat",
+        json={"message": query},
+        headers=headers,
+        stream=True,
+        timeout=(HTTP_TIMEOUT_SECONDS, PROBE_READ_TIMEOUT_SECONDS),
+        allow_redirects=False,
+    ) as response:
+        response.raise_for_status()
+        evidence = False
+        for line in response.iter_lines():
+            if time.monotonic() >= deadline:
+                return False
+            if not line.startswith(b"data: {"):
+                continue
+            event = json.loads(line[len(b"data: ") :])
+            if event.get("type") == "eval_evidence" and event.get("request_id") == request_id:
+                evidence = bool(event.get("retrieved_contexts"))
+            if event.get("type") == "done":
+                return (
+                    evidence
+                    and event.get("request_id") == request_id
+                    and event.get("eval_status") == "ok"
+                    and event.get("deps", {}).get("status") == "ok"
+                )
+    return False
+
+
+def _rag_profile(args: argparse.Namespace, inputs: dict) -> dict:
+    profile = json.loads(args.rag_profile_json)
+    required = (
+        "ogx_image",
+        "database_image",
+        "database_secret",
+        "guardrails_url",
+        "guardrails_config_id",
+        "embedding_model",
+        "embedding_dimension",
+        "ogx_storage",
+        "database_storage",
+        "retrieval_probe_query",
+    )
+    missing = [key for key in required if not profile.get(key)]
+    if missing:
+        raise ValueError(f"qualified RAG profile is missing: {', '.join(missing)}")
+    if not profile["embedding_model"].startswith("sentence-transformers/"):
+        raise ValueError("RAG evaluation requires the inline CPU embedding provider")
+    if int(profile["embedding_dimension"]) <= 0:
+        raise ValueError("RAG embedding dimensions must be positive")
+    return {**profile, "system_prompt": inputs["system_prompt"]}
+
+
+def _rag_config(client: K8sClient, run: EvalRun, source: str) -> list[dict]:
+    source_config = client.get("ConfigMap", source)
+    rendered = (source_config or {}).get("data", {}).get(OGX_CONFIG_KEY)
+    if not rendered:
+        raise EvalEndpointError(f"ConfigMap {source} lacks {OGX_CONFIG_KEY}")
+    labels = run.labels("candidate")
+    return [
+        config_map(run.name("config"), labels, {OGX_CONFIG_KEY: rendered}),
+        config_map(run.name("db-init"), labels, {"init.sql": CONFIGURE_PGVECTOR_SQL}),
+    ]
+
+
+def _owned_deployment_ready(client: K8sClient, run: EvalRun, role: str) -> bool:
+    name = run.name(role)
+    controller = client.get("Deployment", name)
+    if not controller or not _owns(controller, run, "candidate"):
+        return False
+    pods = _ready_service_pods(client, name)
+    if any(not _belongs_to_deployment(pod, controller, client) for pod in pods):
+        raise EvalEndpointError(f"{role} endpoint does not belong to the current run deployment")
+    return bool(pods)
+
+
+def _seed_rag(run: EvalRun, inputs: dict, args: argparse.Namespace, profile: dict) -> None:
+    from bootstrap.eval_corpus import seed_eval_corpus
+
+    seed_eval_corpus(
+        s4_client(S4Settings.from_env()),
+        OgxClient(run.ogx_url),
+        args.vector_store_name,
+        inputs["corpus_manifest_uri"],
+        inputs["corpus_manifest_sha256"],
+        profile,
+    )
+
+
+def _up_rag(
     client: K8sClient,
-    manifests: list[dict],
-    timeout_seconds: float,
-    poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
-    clock=time.monotonic,
-    sleep=time.sleep,
+    run: EvalRun,
+    args: argparse.Namespace,
+    inputs: dict,
+    candidate: dict,
+    deadline: float,
 ) -> None:
-    """Apply every manifest, then wait for the IS and BFF to become ready."""
-    for manifest in manifests:
-        client.apply(manifest)
-        logger.info("applied %s %s", manifest["kind"], manifest["metadata"]["name"])
-    deadline = clock() + timeout_seconds
-    pending = {manifest["kind"] for manifest in manifests}
-    while pending:
-        for kind in sorted(pending):
-            if _ready(client, kind, manifests):
-                pending.discard(kind)
-        if not pending:
-            break
-        if clock() >= deadline:
-            raise EvalEndpointError(
-                f"eval endpoints not ready after {timeout_seconds:.0f}s: {sorted(pending)}"
-            )
-        sleep(poll_interval_seconds)
-    logger.info("eval endpoints ready")
+    predictor = _manifest_object(args.predictor_endpoints, run)
+    if predictor != _record(run, "candidate", inputs, candidate):
+        raise ValueError("RAG requires the matching candidate predictor artifact")
+    _wait(
+        lambda: _predictor_ready(client, run, "candidate", inputs["base_model"]),
+        deadline,
+        "candidate predictor",
+    )
+    profile = _rag_profile(args, inputs)
+    manifests = _rag_config(client, run, args.ogx_config_map)
+    for role, port in RAG_ROLES.items():
+        manifests.extend(_rag_network(run, role, port))
+    manifests.append(database_deployment(run, profile))
+    _create_all(client, manifests, run, "candidate")
+    _wait(lambda: _owned_deployment_ready(client, run, "db"), deadline, "eval database")
+    _create_all(client, [ogx_deployment(run, inputs["base_model"], profile)], run, "candidate")
+    _wait(lambda: _owned_deployment_ready(client, run, "ogx"), deadline, "eval OGX")
+    _seed_rag(run, inputs, args, profile)
+    bff = bff_deployment(run, args.bff_image, inputs["base_model"], args.vector_store_name, profile)
+    _create_all(client, [bff], run, "candidate")
+    _wait(lambda: _owned_deployment_ready(client, run, "bff"), deadline, "eval BFF")
+    if not _probe_rag(run.bff_url, profile["retrieval_probe_query"], deadline):
+        raise EvalEndpointError("eval BFF probe failed to return same-request retrieval evidence")
 
 
-def _ready(client: K8sClient, kind: str, manifests: list[dict]) -> bool:
-    """Ready condition of one applied object (InferenceService or BFF)."""
-    names = {manifest["kind"]: manifest["metadata"]["name"] for manifest in manifests}
-    if kind == "InferenceService":
-        isvc = client.get("InferenceService", names["InferenceService"])
-        conditions = (isvc or {}).get("status", {}).get("conditions") or []
-        return any(
-            condition.get("type") == "Ready" and condition.get("status") == "True"
-            for condition in conditions
+def _phase_resources(run: EvalRun, phase: str) -> list[tuple[str, str]]:
+    if phase == "trainer":
+        return [("TrainJob", f"osft-train-{run.run_id}")]
+    predictor_service = run.name(PREDICTOR_ROLES[phase] + "-svc")
+    resources = [("Service", predictor_service), ("InferenceService", run.predictor(phase))]
+    if phase == "candidate":
+        for role in RAG_ROLES:
+            name = run.name(role)
+            resources.extend([("Service", name), ("Deployment", name)])
+        resources.extend([("ConfigMap", run.name("config")), ("ConfigMap", run.name("db-init"))])
+    return resources
+
+
+def _phase_pods(client: K8sClient, run: EvalRun, phase: str) -> bool:
+    if phase == "trainer":
+        return bool(client.list("Pod", label_selector=f"{JOBSET_LABEL}=osft-train-{run.run_id}"))
+    selector = run.predictor_selector(phase)["app"]
+    if client.list("Pod", label_selector=f"app={selector}"):
+        return True
+    if phase == "candidate":
+        return bool(
+            client.list("Pod", label_selector=f"{RUN_LABEL}={run.run_id},{PHASE_LABEL}=candidate")
         )
-    if kind == "Deployment":
-        deployment = client.get("Deployment", names["Deployment"])
-        conditions = (deployment or {}).get("status", {}).get("conditions") or []
-        return any(
-            condition.get("type") == "Available" and condition.get("status") == "True"
-            for condition in conditions
+    return False
+
+
+def _delete_owned(client: K8sClient, run: EvalRun, phase: str, resources: list[tuple]) -> None:
+    conflicts = []
+    for kind, name in resources:
+        resource = client.get(kind, name)
+        if not resource:
+            continue
+        if not _owns(resource, run, phase):
+            conflicts.append(f"{kind}/{name}")
+            continue
+        client.delete(kind, name, uid=resource["metadata"]["uid"])
+    if conflicts:
+        raise EvalEndpointError(f"refusing to delete unowned resources: {', '.join(conflicts)}")
+
+
+def _down_phase(client: K8sClient, run: EvalRun, phase: str, deadline: float) -> None:
+    resources = _phase_resources(run, phase)
+    policies = []
+    if phase != "trainer":
+        svc_name = run.name(PREDICTOR_ROLES[phase] + "-svc")
+        policies.append(("NetworkPolicy", svc_name))
+    if phase == "candidate":
+        policies.extend(("NetworkPolicy", run.name(role)) for role in RAG_ROLES)
+    _delete_owned(client, run, phase, resources)
+    _wait(
+        lambda: (
+            not any(client.get(kind, name) for kind, name in resources)
+            and not _phase_pods(client, run, phase)
+        ),
+        deadline,
+        f"{phase} workloads and pods to terminate",
+    )
+    _delete_owned(client, run, phase, policies)
+    _wait(
+        lambda: not any(client.get(kind, name) for kind, name in policies),
+        deadline,
+        f"{phase} network policies to terminate",
+    )
+
+
+def _down(client: K8sClient, run: EvalRun, phase: str, deadline: float) -> None:
+    phases = (*PREDICTOR_ROLES, "trainer") if phase == "all" else (phase,)
+    failures = []
+    for selected in phases:
+        try:
+            _down_phase(client, run, selected, deadline)
+        except (K8sError, EvalEndpointError) as error:
+            failures.append(str(error))
+    if failures:
+        raise EvalEndpointError("; ".join(failures))
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="eval-endpoints", description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    up = actions.add_parser("up")
+    down = actions.add_parser("down")
+    for action in (up, down):
+        action.add_argument("--run-id", required=True)
+        action.add_argument("--wait-seconds", type=float, default=DEFAULT_WAIT_SECONDS)
+    down.add_argument("--phase", required=True, choices=(*PREDICTOR_ROLES, "trainer", "all"))
+    up.add_argument("--phase", required=True, choices=(*PREDICTOR_ROLES, "rag"))
+    up.add_argument("--inputs", required=True)
+    up.add_argument("--output", required=True)
+    up.add_argument("--candidate")
+    up.add_argument("--predictor-endpoints")
+    up.add_argument("--bootstrap-image")
+    up.add_argument("--vllm-image")
+    up.add_argument("--bff-image")
+    up.add_argument("--hf-token-secret", default="")
+    up.add_argument("--bucket", default=DEFAULT_BUCKET)
+    up.add_argument("--kserve-deployment-mode", choices=KSERVE_MODES, default="Standard")
+    up.add_argument("--vllm-args-json", default="[]")
+    up.add_argument("--resources-json", default="{}")
+    up.add_argument("--candidate-resources-json")
+    up.add_argument("--node-selector-json", default="{}")
+    up.add_argument("--tolerations-json", default="[]")
+    up.add_argument("--rag-profile-json", default="{}")
+    up.add_argument("--ogx-config-map", default=RUN_CONFIG_DEFAULT)
+    up.add_argument("--vector-store-name", default=RAG_STORE_DEFAULT)
+    return parser
+
+
+def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if not isfinite(args.wait_seconds) or args.wait_seconds <= 0:
+        parser.error("--wait-seconds must be positive")
+    if args.action != "up":
+        return
+    required = (
+        ("candidate", "predictor_endpoints", "bff_image")
+        if args.phase == "rag"
+        else (
+            ("vllm_image", "bootstrap_image", "candidate")
+            if args.phase == "candidate"
+            else ("vllm_image",)
         )
-    # Services and ConfigMaps have no readiness to wait on.
-    return True
+    )
+    missing = [f"--{flag.replace('_', '-')}" for flag in required if not getattr(args, flag)]
+    if missing:
+        parser.error(f"{args.phase} requires {', '.join(missing)}")
 
 
-def tear_down(client: K8sClient, run_id: str) -> None:
-    """Delete this run's eval objects; already-gone is success (idempotent)."""
-    for kind, name in (
-        ("InferenceService", eval_llm_name(run_id)),
-        ("Service", BRIDGE_SERVICE_NAME),
-        ("Service", eval_bff_name(run_id)),
-        ("Deployment", eval_bff_name(run_id)),
-    ):
-        client.delete(kind, name)
-        logger.info("deleted %s %s", kind, name)
+def _up(client: K8sClient, run: EvalRun, args: argparse.Namespace, deadline: float) -> None:
+    inputs = _manifest_object(args.inputs, run)
+    if not REVISION_PATTERN.fullmatch(inputs.get("base_revision", "")):
+        raise ValueError("inputs must pin the base model to an immutable HF revision")
+    candidate = _load_candidate(args, run, inputs)
+    if args.phase == "rag":
+        _up_rag(client, run, args, inputs, candidate, deadline)
+    else:
+        _up_predictor(client, run, args, inputs, candidate, deadline)
+    destination = Path(args.output)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        json.dumps(_record(run, args.phase, inputs, candidate)), encoding="utf-8"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="eval-endpoints",
-        description="Stand up / tear down the pipeline's per-run eval endpoints",
-    )
-    parser.add_argument("action", choices=["up", "down"], help="apply + wait, or delete")
-    parser.add_argument("--run-id", required=True, help="pipeline run id (names the objects)")
-    parser.add_argument("--cleanup-trainer", action="store_true")
-    parser.add_argument("--development-dataset", default="")
-    parser.add_argument("--base-model", help="model being fine-tuned (served-model-name)")
-    parser.add_argument("--checkpoint-s3-uri", help="raw S4 prefix of the tuned checkpoint")
-    parser.add_argument("--bucket", default="noka-artifacts", help="S4 bucket")
-    parser.add_argument("--bootstrap-image", help="noka-bootstrap image (fetch initContainer)")
-    parser.add_argument(
-        "--vllm-image", default="vllm/vllm-openai:v0.34.0", help="vLLM server image"
-    )
-    parser.add_argument(
-        "--kserve-deployment-mode",
-        choices=KSERVE_DEPLOYMENT_MODES,
-        default=DEFAULT_KSERVE_DEPLOYMENT_MODE,
-    )
-    parser.add_argument("--bff-image", help="noka-bff image (per-run BFF)")
-    parser.add_argument("--vector-store-name", default="noc-corpus", help="OGX vector store name")
-    parser.add_argument(
-        "--vllm-args-json",
-        default=None,
-        help="vLLM args after --model/--served-model-name as a JSON array"
-        " (default: the chart's gpt-oss-20b serving args; pass the base"
-        " model's own args for any other model)",
-    )
-    parser.add_argument("--resources-json", default="{}", help="vLLM container resources as JSON")
-    parser.add_argument("--tolerations-json", default="[]", help="GPU-node tolerations as JSON")
-    parser.add_argument(
-        "--wait-seconds",
-        type=float,
-        default=DEFAULT_WAIT_SECONDS,
-        help="readiness wait budget (checkpoint fetch + model load)",
-    )
-    args = parser.parse_args(argv)
+    from bootstrap.seed_corpus import SeedError
 
+    parser = _parser()
+    args = parser.parse_args(argv)
+    _validate_args(parser, args)
     try:
+        run = EvalRun(args.run_id)
+        deadline = time.monotonic() + args.wait_seconds
         client = K8sClient()
         if args.action == "down":
-            try:
-                if not args.development_dataset:
-                    tear_down(client, args.run_id)
-            finally:
-                if args.cleanup_trainer:
-                    clean_up_active_trainjob(client, args.run_id)
-            return 0
-        missing = [
-            flag
-            for flag in ("base_model", "checkpoint_s3_uri", "bootstrap_image", "bff_image")
-            if not getattr(args, flag)
-        ]
-        if missing:
-            parser.error(f"up requires --{', --'.join(flag.replace('_', '-') for flag in missing)}")
-        manifests = [
-            build_inference_service(
-                run_id=args.run_id,
-                bootstrap_image=args.bootstrap_image,
-                vllm_image=args.vllm_image,
-                base_model=args.base_model,
-                checkpoint_s3_uri=args.checkpoint_s3_uri,
-                bucket=args.bucket,
-                vllm_args=json.loads(args.vllm_args_json) if args.vllm_args_json else None,
-                resources=json.loads(args.resources_json),
-                tolerations=json.loads(args.tolerations_json),
-                deployment_mode=args.kserve_deployment_mode,
-            ),
-            build_bridge_service(args.run_id),
-            build_bff_deployment(
-                run_id=args.run_id,
-                bff_image=args.bff_image,
-                base_model=args.base_model,
-                vector_store_name=args.vector_store_name,
-            ),
-            build_bff_service(args.run_id),
-        ]
-        bring_up(client, manifests, args.wait_seconds)
-    except (K8sError, EvalEndpointError, ValueError) as error:
+            _down(client, run, args.phase, deadline)
+        else:
+            _up(client, run, args, deadline)
+    except (
+        K8sError,
+        EvalEndpointError,
+        SeedError,
+        OgxError,
+        BotoCoreError,
+        ClientError,
+        requests.RequestException,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as error:
         print(f"eval-endpoints {args.action} failed: {error}", file=sys.stderr)
         return 1
-    print(f"tuned model: http://{BRIDGE_SERVICE_NAME}/v1 (model {args.base_model})")
-    print(f"tuned RAG BFF: http://{eval_bff_name(args.run_id)}:8000")
     return 0
 
 

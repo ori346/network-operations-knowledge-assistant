@@ -225,32 +225,41 @@ def _endpoints_wait_seconds(pipelines_values: dict) -> float:
     return seconds
 
 
-def _judge_threshold(key: str, value) -> str | None:
-    """A gate threshold from ``evals.job.judge.<key>``: None/empty means
-    "use the gate's packaged defaults" (the baked env stays unset);
-    anything else must be a number in the gate's own 0.0–1.0 range
-    (gate.py ``_thresholds_error``) so a typo fails HERE, at compile
-    time — not from the evals step after the 4h sdg + 12h train legs.
-    An explicit 0.0 is valid and bakes a pass-always gate: a conscious
-    "disable this threshold" distinct from the packaged default (unlike
-    the timeouts, where 0 is nonsense and rejected). The value is
-    string-coerced, so an unquoted YAML float or a ``--set`` override
-    does not flow into the baked env as a float."""
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        raise SystemExit(
-            f"evals.job.judge.{key} must be a number between 0.0 and 1.0, got {value!r}"
-        )
-    try:
-        threshold = float(value)
-    except (TypeError, ValueError):
-        raise SystemExit(
-            f"evals.job.judge.{key} must be a number between 0.0 and 1.0, got {value!r}"
-        ) from None
-    if not 0.0 <= threshold <= 1.0:
-        raise SystemExit(f"evals.job.judge.{key} must be between 0.0 and 1.0, got {value!r}")
-    return str(value)
+def _eval_profile(values: dict, pipelines: dict) -> dict:
+    rag = pipelines.get("evalRag") or {}
+    bff = values["bff"]
+    guardrails = values.get("guardrails") or {}
+    return {
+        "ogx_image": rag.get("ogxImage", ""),
+        "database_image": rag.get("databaseImage", ""),
+        "database_secret": rag.get("databaseSecret", "pgvector"),
+        "guardrails_url": rag.get("guardrailsUrl")
+        or ("http://guardrails:8000" if guardrails.get("enabled") else ""),
+        "guardrails_config_id": guardrails.get("configId", "noka"),
+        "embedding_model": _embedding_model(values),
+        "embedding_dimension": values["embedding"].get("dimension", 768),
+        "bff_resources": bff.get("resources", {}),
+        "ogx_resources": (values.get("ogx-ai") or {}).get("resources", {}),
+        "database_resources": rag.get("databaseResources", {}),
+        "ogx_storage": rag.get("ogxStorage", ""),
+        "database_storage": rag.get("databaseStorage", ""),
+        "retrieval_probe_query": rag.get("retrievalProbeQuery", ""),
+        "bff_max_output_tokens": bff.get("promotedMaxOutputTokens", 16384),
+        "bff_model_timeout_seconds": bff.get("modelTimeoutSeconds", "900"),
+    }
+
+
+def _configured_judge(values: dict, pipelines: dict) -> tuple[str, str]:
+    judge = values["evals"]["job"].get("judge") or {}
+    legacy = pipelines.get("ragasJudge") or {}
+    current_pair = (judge.get("url", ""), judge.get("model", ""))
+    legacy_pair = (legacy.get("url", ""), legacy.get("model", ""))
+    if any(current_pair) and any(legacy_pair) and current_pair != legacy_pair:
+        raise SystemExit("configure one independent judge in evals.job.judge")
+    url, model = current_pair if any(current_pair) else legacy_pair
+    if bool(url) != bool(model):
+        raise SystemExit("set both evals.job.judge.url and evals.job.judge.model")
+    return url, model
 
 
 def config_from_values(values: dict) -> PipelineConfig:
@@ -266,24 +275,24 @@ def config_from_values(values: dict) -> PipelineConfig:
     if not base_model:
         raise SystemExit("neither osft.baseModel nor serving.modelId is set")
     serving_model = _serving_model(values, base_model)
-    # The chart mounts the HF token Secret only when serving.hfToken is set.
-    hf_token_secret = "hf-token" if values["serving"].get("hfToken") else None
-    ragas_judge = values["pipelines"].get("ragasJudge", {})
-    judge_url = ragas_judge.get("url", "")
-    judge_model = ragas_judge.get("model", "")
-    if bool(judge_url) != bool(judge_model):
-        raise SystemExit("set both pipelines.ragasJudge.url and pipelines.ragasJudge.model")
     pipelines_values = values.get("pipelines") or {}
-    # evals.job.judge.* values; empty string = the gate's packaged default.
-    judge_values = (values.get("evals", {}).get("job", {}) or {}).get("judge") or {}
+    hf_token_secret = pipelines_values.get("evalHfTokenSecret") or (
+        "hf-token" if values["serving"].get("hfToken") else None
+    )
+    judge_url, judge_model = _configured_judge(values, pipelines_values)
+    judge = values["evals"]["job"].get("judge") or {}
+    embedding = pipelines_values.get("evalEmbedding") or {}
+    image_refs = pipelines_values.get("evalImages") or {}
+    registry_required = values["mlflow"].get("enabled", True)
+    base_resources = serving_model.get("resources") or {}
 
     return PipelineConfig(
         images=PipelineImages(
-            bootstrap=image(values["bootstrap"]),
-            evals=image(values["evals"]["job"]),
-            bff=image(values["bff"]),
-            trainer=image(values["osft"]),
-            vllm=values["pipelines"]["evalVllmImage"],
+            bootstrap=image_refs.get("bootstrap") or image(values["bootstrap"]),
+            evals=image_refs.get("evals") or image(values["evals"]["job"]),
+            bff=image_refs.get("bff") or image(values["bff"]),
+            trainer=image_refs.get("trainer") or image(values["osft"]),
+            vllm=image_refs.get("vllm") or values["pipelines"]["evalVllmImage"],
         ),
         base_model=base_model,
         bucket=values["bootstrap"]["bucket"],
@@ -295,25 +304,32 @@ def config_from_values(values: dict) -> PipelineConfig:
         sdg_max_completions=values["pipelines"].get("sdgMaxCompletionsPerPrompt", 0),
         trainer_resources=values["osft"]["resources"],
         vllm_args=_without_download_dir(serving_model.get("args") or []),
-        vllm_resources=serving_model.get("resources"),
+        vllm_resources=base_resources,
         gpu_tolerations=serving_model.get("tolerations"),
-        mlflow_tracking_uri=values["mlflow"]["trackingUrl"],
+        mlflow_tracking_uri=values["mlflow"]["trackingUrl"] if registry_required else "",
         mlflow_workspace=NAMESPACE_PLACEHOLDER,
         mlflow_experiment=values["evals"]["job"]["experimentName"],
         embedding_model=_embedding_model(values),
         ragas_judge_url=judge_url,
         ragas_judge_model=judge_model,
-        vector_store_name=values["bff"]["ogxVectorStoreName"],
         hf_token_secret=hf_token_secret,
         name=pipeline_name_from_values(values),
         step_timeouts=_step_timeouts(pipelines_values),
         endpoints_wait_seconds=_endpoints_wait_seconds(pipelines_values),
-        judge_correctness_threshold=_judge_threshold(
-            "correctnessThreshold", judge_values.get("correctnessThreshold")
-        ),
-        judge_refusal_threshold=_judge_threshold(
-            "refusalThreshold", judge_values.get("refusalThreshold")
-        ),
+        base_revision=values["osft"].get("baseRevision", ""),
+        parent_checkpoint=values["osft"].get("resumeFromCheckpoint", ""),
+        judge_revision=judge.get("revision", ""),
+        judge_key_secret=judge.get("keySecret", ""),
+        embedding_url=embedding.get("url", ""),
+        embedding_revision=embedding.get("revision", ""),
+        embedding_key_secret=embedding.get("keySecret", ""),
+        mcq_revision=pipelines_values.get("evalMcqRevision", ""),
+        eval_node_selector=serving_model.get("nodeSelector"),
+        candidate_resources=pipelines_values.get("evalCandidateResources") or base_resources,
+        rag_profile=_eval_profile(values, pipelines_values),
+        vector_store_name=values["bff"].get("ogxVectorStoreName", "noc-corpus"),
+        eval_resources=values["evals"]["job"].get("resources"),
+        registry_required=registry_required,
     )
 
 

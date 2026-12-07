@@ -53,6 +53,7 @@ rules:
       - ""
     resources:
       - services
+      - configmaps
     verbs:
       - get
       - list
@@ -60,6 +61,33 @@ rules:
       - create
       - update
       - patch
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+  - apiGroups:
+      - apps
+    resources:
+      - replicasets
+    verbs:
+      - get
+  - apiGroups:
+      - discovery.k8s.io
+    resources:
+      - endpointslices
+    verbs:
+      - list
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - networkpolicies
+    verbs:
+      - get
+      - create
       - delete
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -76,6 +104,7 @@ subjects:
   - kind: ServiceAccount
     name: pipeline-runner-{{ .Values.pipelines.name }}
     namespace: {{ .Release.Namespace }}
+{{- if .Values.mlflow.enabled }}
 ---
 # Platform-MLflow edit for the run pods: evals logs the gating run,
 # promote registers the checkpoint.
@@ -94,7 +123,7 @@ subjects:
     name: pipeline-runner-{{ .Values.pipelines.name }}
     namespace: {{ .Release.Namespace }}
 ---
-# Platform-MLflow reads for experiment lookup and the gate.
+# Platform-MLflow reads for experiment lookup and registry verification.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -142,4 +171,5 @@ subjects:
   - kind: ServiceAccount
     name: pipeline-runner-{{ .Values.pipelines.name }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}

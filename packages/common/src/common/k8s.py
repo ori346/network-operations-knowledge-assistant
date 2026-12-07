@@ -31,7 +31,11 @@ REQUEST_TIMEOUT_SECONDS = 30.0
 KIND_API = {
     "ConfigMap": ("", "v1", "configmaps"),
     "Deployment": ("apps", "v1", "deployments"),
+    "EndpointSlice": ("discovery.k8s.io", "v1", "endpointslices"),
     "InferenceService": ("serving.kserve.io", "v1beta1", "inferenceservices"),
+    "NetworkPolicy": ("networking.k8s.io", "v1", "networkpolicies"),
+    "Pod": ("", "v1", "pods"),
+    "ReplicaSet": ("apps", "v1", "replicasets"),
     "Service": ("", "v1", "services"),
     "TrainJob": ("trainer.kubeflow.org", "v1alpha1", "trainjobs"),
 }
@@ -94,20 +98,53 @@ class K8sClient:
         self._check_kind(kind)
         return self._request("GET", self._url(kind, name), tolerated_codes=(404,))
 
-    def delete(self, kind: str, name: str) -> bool:
+    def create(self, manifest: dict) -> dict | None:
+        """Create without adopting an existing name. A conflict returns None."""
+        return self._request(
+            "POST",
+            self._url(manifest["kind"]),
+            headers={"Content-Type": "application/json"},
+            body=manifest,
+            tolerated_codes=(409,),
+        )
+
+    def list(self, kind: str, *, label_selector: str) -> list[dict]:
+        """Return all objects with the given labels in this namespace."""
+        resources = []
+        params = {"labelSelector": label_selector, "limit": "500"}
+        while True:
+            page = self._request("GET", self._url(kind), params=params)
+            resources.extend(page["items"])
+            continuation = page.get("metadata", {}).get("continue")
+            if not continuation:
+                return resources
+            params["continue"] = continuation
+
+    def delete(self, kind: str, name: str, *, uid: str | None = None) -> bool:
         """Delete one object; True when deleted, False when already gone."""
         self._check_kind(kind)
-        self._request("DELETE", self._url(kind, name), tolerated_codes=(404,))
+        options = (
+            {"preconditions": {"uid": uid}, "propagationPolicy": "Foreground"} if uid else None
+        )
+        self._request(
+            "DELETE",
+            self._url(kind, name),
+            body=options,
+            tolerated_codes=(404,),
+            headers={"Content-Type": "application/json"} if options else None,
+        )
         return True
 
-    def _url(self, kind: str, name: str) -> str:
+    def _url(self, kind: str, name: str = "") -> str:
+        self._check_kind(kind)
         group, version, plural = KIND_API[kind]
         resource_root = (
             f"{self.api_url}/api/{version}"
             if not group
             else f"{self.api_url}/apis/{group}/{version}"
         )
-        return f"{resource_root}/namespaces/{self.namespace}/{plural}/{name}"
+        collection = f"{resource_root}/namespaces/{self.namespace}/{plural}"
+        return f"{collection}/{name}" if name else collection
 
     def _check_kind(self, kind: str) -> None:
         if kind not in KIND_API:

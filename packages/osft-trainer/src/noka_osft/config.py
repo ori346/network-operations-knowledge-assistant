@@ -10,6 +10,8 @@ import math
 import os
 from dataclasses import dataclass
 
+from common.checkpoint_manifest import COMMIT_PATTERN
+
 # Recommended band (notebooks/osft/osft_finetune.ipynb): low preserves
 # general telecom knowledge, high absorbs more runbook specificity.
 RECOMMENDED_RATIO_BAND = (0.2, 0.3)
@@ -38,10 +40,13 @@ class TrainConfig:
     upload_required: bool = False
     max_seq_len: int = DEFAULT_TOKEN_LIMIT
     max_tokens_per_gpu: int = DEFAULT_TOKEN_LIMIT
+    base_revision: str = ""
 
     def __post_init__(self) -> None:
         if not self.base_model:
             raise ValueError("base model must not be empty")
+        if self.base_revision and not COMMIT_PATTERN.fullmatch(self.base_revision):
+            raise ValueError("base revision must be an immutable Hub commit SHA")
         if not 0 < self.unfreeze_rank_ratio <= 1:
             raise ValueError(
                 f"unfreeze_rank_ratio must be in (0, 1], got {self.unfreeze_rank_ratio}"
@@ -63,6 +68,7 @@ class TrainConfig:
     def from_cli(cls, argv: list[str] | None = None) -> "TrainConfig":
         parser = argparse.ArgumentParser(prog="noka_osft.train")
         parser.add_argument("--base-model", required=True)
+        parser.add_argument("--base-revision", default="")
         parser.add_argument("--train-data-path", required=True)
         parser.add_argument("--output-dir", required=True)
         parser.add_argument("--unfreeze-rank-ratio", type=float, required=True)

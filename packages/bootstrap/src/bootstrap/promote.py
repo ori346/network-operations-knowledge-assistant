@@ -46,9 +46,11 @@ import json
 import sys
 from pathlib import Path
 
+from botocore.exceptions import BotoCoreError, ClientError
 from common.mlflow import MlflowRegistryError
 
 from bootstrap.checkpoint_sync import CheckpointGateError, CheckpointLineage, sync_checkpoint
+from bootstrap.comparison_promotion import POLICY, promote_comparison
 from bootstrap.model_sync import ModelSyncError
 
 
@@ -102,12 +104,25 @@ def main(argv: list[str] | None = None) -> int:
         help="S3 URL of the checkpoint this run continued from (recorded as"
         " lineage; empty means trained from the base model directly)",
     )
+    parser.add_argument("--require-comparison", action="store_true")
+    parser.add_argument("--run-id")
+    parser.add_argument("--candidate")
+    parser.add_argument("--promotion-output")
+    parser.add_argument("--registry-required", action="store_true")
     args = parser.parse_args(argv)
 
     if bool(args.checkpoint_dir) == bool(args.checkpoint_s3_uri):
         parser.error(
             "give exactly one checkpoint source: the positional directory or --checkpoint-s3-uri"
         )
+    if args.require_comparison:
+        if not all((args.run_id, args.candidate, args.promotion_output, args.checkpoint_s3_uri)):
+            parser.error(
+                "--require-comparison needs --run-id, --candidate, --promotion-output and --checkpoint-s3-uri"
+            )
+        return _promote_comparison(args)
+    if args.run_id or args.candidate or args.promotion_output or args.registry_required:
+        parser.error("comparison promotion options require --require-comparison")
 
     lineage = CheckpointLineage(
         base_model=args.base_model,
@@ -117,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         report = load_gate_report(args.gate_report)
+        if isinstance(report, dict) and report.get("policy") == POLICY:
+            raise CheckpointGateError("a three-way report requires --require-comparison")
         if args.checkpoint_s3_uri:
             from bootstrap.checkpoint_sync import sync_checkpoint_from_prefix
 
@@ -143,6 +160,24 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for source, destination in results.items():
         print(f"{source} -> {destination}")
+    return 0
+
+
+def _promote_comparison(args) -> int:
+    try:
+        print(promote_comparison(args))
+    except (
+        CheckpointGateError,
+        ModelSyncError,
+        MlflowRegistryError,
+        BotoCoreError,
+        ClientError,
+        ValueError,
+        KeyError,
+        OSError,
+    ) as error:
+        print(f"comparison promotion failed: {error}", file=sys.stderr)
+        return 1
     return 0
 
 

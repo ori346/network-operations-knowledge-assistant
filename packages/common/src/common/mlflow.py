@@ -34,9 +34,7 @@ Two clients over that one protocol:
     list.
 
 * the **tracking/results client** (``MlflowEvalsClient``, ``httpx``)
-  used by the eval harness: RHOAI Evaluation Hub runs the eval legs as
-  in-cluster jobs and logs their scores as MLflow runs, so the promotion
-  gate can consume platform results instead of CI-artifact JSON files.
+  used by the repository's eval harness and KFP report publisher.
   The read side (``latest_run_metrics``) fetches the metrics of an
   experiment's latest finished run for the gate; the write side
   (``log_finished_run``) records one finished run of gating metrics for
@@ -338,16 +336,15 @@ class MlflowEvalsClient:
     ) -> dict[str, float]:
         r"""Metrics of the most recent FINISHED run in ``experiment_name``.
 
-        EvalHub creates a fresh run per evaluation; the search asks the
+        The deployed eval Job creates a fresh run per evaluation. The search asks the
         server for FINISHED runs only, ordered by start time (descending),
         so a crashed latest attempt does not shadow the last good result
         and the result window cannot be filled with non-finished runs.
 
         ``run_name`` pins the read to the run tagged with that name (the
         in-cluster eval job tags its run ``evals-<runId>`` and gates on
-        exactly that run) so a concurrent FINISHED run in the same
-        experiment — another operator's job, an EvalHub run — is never
-        scored instead. The name filter is applied client-side: the
+        exactly that run) so it never scores another job's concurrent
+        FINISHED run in the same experiment. The name filter is applied client-side: the
         server-side ``tags.\`mlflow.runName\`` filter string is not
         portable across MLflow fronts, but run tags come back in every
         search response. Search pages are followed (``next_page_token``)
@@ -405,10 +402,12 @@ class MlflowEvalsClient:
         experiment_name: str,
         metrics: dict[str, float],
         run_name: str | None = None,
+        *,
+        run_tags: dict[str, str] | None = None,
     ) -> str:
         """Record one FINISHED run of ``metrics``; return its run id.
 
-        The write side of the EvalHub seam: the in-cluster eval job logs
+        The in-cluster eval job logs
         its gating metrics (lm-eval task accuracies + RAGAS scores) as a
         single finished run, which ``latest_run_metrics`` — and therefore
         the promotion gate — then reads back. The run is marked FINISHED
@@ -417,7 +416,9 @@ class MlflowEvalsClient:
         """
         experiment_id = self._get_or_create_experiment(experiment_name)
         timestamp_ms = int(time.time() * 1000)
-        tags = [{"key": RUN_NAME_TAG, "value": run_name}] if run_name else []
+        tags = [{"key": key, "value": value} for key, value in (run_tags or {}).items()]
+        if run_name:
+            tags.append({"key": RUN_NAME_TAG, "value": run_name})
         created = self._request(
             "POST",
             RUN_CREATE,

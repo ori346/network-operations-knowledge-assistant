@@ -46,6 +46,7 @@ from common.s4 import DOCUMENTS_S3_PREFIX
 
 from bootstrap.artifacts import fetch_artifacts
 from bootstrap.checkpoint_sync import fetch_checkpoint
+from bootstrap.eval_checkpoint import main as eval_checkpoint_main
 from bootstrap.eval_endpoints import main as eval_endpoints_main
 from bootstrap.gsma_fetch import fetch_gsma
 from bootstrap.model_sync import sync_model
@@ -56,7 +57,9 @@ from bootstrap.trainjob import main as trainjob_main
 from bootstrap.upload_corpus import upload_corpus
 
 COMMANDS = (
+    "eval-checkpoint",
     "eval-endpoints",
+    "fetch-eval-checkpoint",
     "fetch-artifacts",
     "fetch-checkpoint",
     "fetch-gsma",
@@ -72,6 +75,8 @@ COMMANDS = (
 ARG_COMMANDS = {"fetch-checkpoint": 2, "upload-documents": 1}
 # Flag-rich commands: parsed by their own argparse modules.
 COMMAND_PARSERS = {
+    "eval-checkpoint": eval_checkpoint_main,
+    "fetch-eval-checkpoint": lambda args: eval_checkpoint_main(["fetch", *args]),
     "eval-endpoints": eval_endpoints_main,
     "launch-trainjob": trainjob_main,
     "promote-checkpoint": promote_main,

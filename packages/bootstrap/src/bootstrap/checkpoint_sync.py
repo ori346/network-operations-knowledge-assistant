@@ -360,6 +360,8 @@ def sync_checkpoint_from_prefix(
     settings: S4Settings | None = None,
     client=None,
     checkpoint_name: str | None = None,
+    manifest_sha256: str | None = None,
+    register: bool = True,
 ) -> dict[str, str]:
     """Promote a raw-prefix checkpoint (S4 server-side copy), gate-gated.
 
@@ -389,25 +391,47 @@ def sync_checkpoint_from_prefix(
     destination_prefix = checkpoint_s3_prefix(lineage.base_model, checkpoint_name)
     s3_url = f"s3://{settings.bucket}/{destination_prefix}"
 
+    if manifest_sha256 is not None:
+        from bootstrap.eval_checkpoint import verified_manifest, verify_objects
+
+        _, files = verified_manifest(client, checkpoint_uri, manifest_sha256)
+        verify_objects(client, source_bucket, source_prefix, files)
+
     if _staged(client, settings.bucket, destination_prefix):
         logger.info("checkpoint already staged in S4; ensuring registry registration")
-        _register_mlflow(lineage, s3_url, evaluation_score)
+        if manifest_sha256 is not None:
+            verified_manifest(client, s3_url, manifest_sha256)
+            verify_objects(client, settings.bucket, destination_prefix, files)
+        if register:
+            _register_mlflow(lineage, s3_url, evaluation_score)
         return {s3_url: "(already staged)"}
 
+    _copy_checkpoint(
+        client, source_bucket, source_prefix, source_keys, settings.bucket, destination_prefix
+    )
+    if manifest_sha256 is not None:
+        verified_manifest(client, s3_url, manifest_sha256, complete=False)
+        verify_objects(client, settings.bucket, destination_prefix, files)
+    client.put_object(
+        Bucket=settings.bucket, Key=f"{destination_prefix}/{COMPLETE_MARKER}", Body=b""
+    )
+    if register:
+        _register_mlflow(lineage, s3_url, evaluation_score)
+    return {s3_url: checkpoint_uri}
+
+
+def _copy_checkpoint(
+    client, source_bucket, source_prefix, source_keys, destination_bucket, destination_prefix
+) -> None:
     copied = 0
     for key in sorted(source_keys):
         if key == f"{source_prefix}/{COMPLETE_MARKER}":
             continue
         destination_key = f"{destination_prefix}/{key.removeprefix(source_prefix + '/')}"
         client.copy_object(
-            Bucket=settings.bucket,
+            Bucket=destination_bucket,
             Key=destination_key,
             CopySource={"Bucket": source_bucket, "Key": key},
         )
         copied += 1
-    client.put_object(
-        Bucket=settings.bucket, Key=f"{destination_prefix}/{COMPLETE_MARKER}", Body=b""
-    )
-    logger.info("checkpoint staged: %d objects at %s (source %s)", copied, s3_url, checkpoint_uri)
-    _register_mlflow(lineage, s3_url, evaluation_score)
-    return {s3_url: checkpoint_uri}
+    logger.info("checkpoint copied: %d objects to %s", copied, destination_prefix)
