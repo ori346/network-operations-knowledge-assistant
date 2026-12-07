@@ -241,10 +241,41 @@ pipelines:
   # -- Teacher completions per prompt for smoke runs; 0 = the counts
   # defined by each SDG flow.
   sdgMaxCompletionsPerPrompt: 0
-  # -- Optional independent RAGAS judge; set both to override self-judging.
+  # -- Legacy alias for evals.job.judge.url/model.
   ragasJudge:
     url: ""
     model: ""
+  # -- Digest-pinned overrides for bootstrap, trainer, evals, bff and vllm.
+  # Required by the three-way preflight. Training-only runs may use tags.
+  evalImages: {}
+  # -- Optional pre-created Secret with an HF_TOKEN key for eval downloads.
+  evalHfTokenSecret: ""
+  # -- Immutable dataset commit for the bundled GSMA MCQ tasks.
+  evalMcqRevision: ""
+  # -- Optional separate OSFT predictor resource budget. Both predictors
+  # require one qualified GPU and explicit ephemeral-storage budgets.
+  evalCandidateResources: {}
+  # -- CPU embedding service reachable independently of the candidate.
+  evalEmbedding:
+    url: ""
+    revision: ""
+    keySecret: ""
+  # -- Qualified, digest-pinned private OGX and arbitrary-UID pgvector
+  # images for the disposable RAG stack. Set storage for the frozen corpus.
+  evalRag:
+    ogxImage: ""
+    databaseImage: ""
+    databaseSecret: pgvector
+    ogxStorage: ""
+    databaseStorage: ""
+    databaseResources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 2Gi
+    retrievalProbeQuery: ""
   name: noka-pipelines
   # -- KFP pipeline name baked into the compiled manifest
   # (chart/files/pipeline-manifest.yaml). Changing it requires
@@ -290,6 +321,8 @@ osft:
   image: noka-osft-trainer
   # -- Empty = derived from serving.modelId (must match the served model).
   baseModel: ""
+  # -- Immutable base model Hub revision. Required for three-way evaluation.
+  baseRevision: ""
   trainDataS3Key: sdg/sdg_output.jsonl
   # -- Raw checkpoint prefix (keep distinct from the gated promotion prefix
   # models/<base>/osft/...).
@@ -403,6 +436,9 @@ evals:
         seed: 0
       url: ""
       model: ""
+      # -- Three-way comparison identity and optional pre-created key Secret.
+      revision: ""
+      keySecret: ""
       # -- Bearer token for the judge endpoint; unset = "EMPTY" (in-cluster
       # endpoints ignore auth). Supply via --set, never committed.
       apiKey: ""

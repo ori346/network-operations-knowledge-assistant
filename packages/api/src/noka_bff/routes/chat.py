@@ -3,9 +3,10 @@
 import json
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from uuid import UUID
 
 from anyio import CancelScope
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from starlette.types import Send
 
@@ -15,6 +16,7 @@ from noka_bff.services.chat_service import ChatService
 router = APIRouter(prefix="/api")
 
 SSE_MEDIA_TYPE = "text/event-stream"
+EVAL_REQUEST_HEADER = "X-NOKA-Eval-Request-ID"
 
 
 class ChatStreamingResponse(StreamingResponse):
@@ -31,6 +33,7 @@ class ChatStreamingResponse(StreamingResponse):
 
 @router.post("/chat")
 async def chat(chat_request: ChatRequest, request: Request) -> StreamingResponse:
+    eval_request_id = _evidence_request_id(chat_request, request)
     chat_service = ChatService(
         settings=request.app.state.settings,
         sessions=request.app.state.sessions,
@@ -38,9 +41,26 @@ async def chat(chat_request: ChatRequest, request: Request) -> StreamingResponse
         guardrails=request.app.state.guardrails,
     )
     events = chat_service.stream_chat_events(
-        message=chat_request.message, session_id=chat_request.session_id
+        message=chat_request.message,
+        session_id=chat_request.session_id,
+        eval_request_id=eval_request_id,
     )
     return ChatStreamingResponse(_as_sse(events), media_type=SSE_MEDIA_TYPE)
+
+
+def _evidence_request_id(chat_request: ChatRequest, request: Request) -> str | None:
+    settings = request.app.state.settings
+    if not settings.eval_evidence_enabled:
+        return None
+    request_id = request.headers.get(EVAL_REQUEST_HEADER)
+    if request_id is None:
+        return None
+    if not settings.guardrails_enabled or chat_request.session_id:
+        raise HTTPException(400, "Evaluation evidence requires a new guarded session")
+    try:
+        return str(UUID(request_id))
+    except ValueError as error:
+        raise HTTPException(400, "Invalid evaluation request ID") from error
 
 
 async def _as_sse(events: AsyncGenerator[dict, None]) -> AsyncGenerator[str, None]:

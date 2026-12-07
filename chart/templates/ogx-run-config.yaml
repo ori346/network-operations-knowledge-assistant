@@ -1,3 +1,175 @@
+{{- define "noka.ogxRunConfig" -}}
+{{- $eval := .evaluation -}}
+{{- $llmBaseUrl := .llmBaseUrl -}}
+{{- $embeddingProviderId := .embeddingProviderId -}}
+{{- with .root }}
+version: 2
+image_name: starter
+apis:
+  - batches
+  - file_processors
+  - files
+  - inference
+  - responses
+  - tool_runtime
+  - vector_io
+providers:
+  inference:
+  - provider_id: noka-llm
+    provider_type: remote::vllm
+    config:
+      base_url: {{ if $eval }}${env.NOKA_EVAL_PREDICTOR_URL}{{ else }}{{ $llmBaseUrl }}{{ end }}
+      api_token: {{ if $eval }}fake{{ else }}{{ index .Values "ogx-ai" "models" "noka-llm" "apiToken" | default "fake" }}{{ end }}
+      max_tokens: {{ index .Values "ogx-ai" "models" "noka-llm" "maxTokens" | default 4096 }}
+      tls_verify: {{ index .Values "ogx-ai" "models" "noka-llm" "tlsVerify" | default false }}
+  {{- if and (not $eval) (eq .Values.embedding.provider "vllm") }}
+  # Embedding provider (embedding.provider: vllm): the chart's vLLM
+  # `--runner pooling` Deployment (embedding-vllm.yaml), reached over
+  # its OpenAI-compatible /v1/embeddings API. Registered statically
+  # below, so OGX starts and validates while the server is still
+  # downloading weights (provider listing errors are swallowed by the
+  # routing table; the seed job retries until the server is up).
+  - provider_id: embedding-vllm
+    provider_type: remote::vllm
+    config:
+      base_url: {{ printf "http://%s:80/v1" (include "noka.serviceName" (dict "root" . "name" "embedding-vllm")) }}
+      api_token: fake
+      tls_verify: false
+  {{- else }}
+  # Embedding provider (default): the inline sentence-transformers
+  # provider — the model (embedding.modelId) loads in-process on CPU.
+  - provider_id: sentence-transformers
+    provider_type: inline::sentence-transformers
+  {{- end }}
+  vector_io:
+  - provider_id: pgvector
+    provider_type: remote::pgvector
+    config:
+      host: {{ if $eval }}${env.POSTGRES_HOST}{{ else }}${env.POSTGRES_HOST:=pgvector}{{ end }}
+      port: ${env.POSTGRES_PORT:=5432}
+      db: {{ if $eval }}${env.POSTGRES_DBNAME}{{ else }}${env.POSTGRES_DBNAME:=rag_blueprint}{{ end }}
+      user: {{ if $eval }}${env.POSTGRES_USER}{{ else }}${env.POSTGRES_USER:=postgres}{{ end }}
+      password: {{ if $eval }}${env.POSTGRES_PASSWORD}{{ else }}${env.POSTGRES_PASSWORD:=rag_password}{{ end }}
+      persistence:
+        namespace: vector_io::pgvector
+        backend: kv_default
+  file_processors:
+  - provider_id: auto
+    provider_type: inline::auto
+    config:
+      # clean_text would collapse whitespace runs and drop blank
+      # lines before chunking; the seed job's pre-chunked uploads
+      # (static single-chunk strategy, bootstrap.seed_corpus
+      # ATTACH_CHUNKING_STRATEGY) must land byte-exact, so it is off.
+      clean_text: false
+  files:
+  - provider_id: meta-reference-files
+    provider_type: inline::localfs
+    config:
+      storage_dir: ${env.FILES_STORAGE_DIR:=~/.llama/distributions/starter/files}
+      metadata_store:
+        table_name: files_metadata
+        backend: sql_default
+  responses:
+  - provider_id: builtin
+    provider_type: inline::builtin
+    config:
+      {{- if $eval }}
+      moderation_endpoint: ${env.NOKA_EVAL_MODERATION_ENDPOINT}
+      {{- else if .Values.guardrails.enabled }}
+      # OpenAI-compatible moderations adapter on the BFF,
+      # translating to NeMo Guardrails /v1/checks. OGX only moderates
+      # requests whose body sets guardrails: true (the BFF adds it).
+      moderation_endpoint: {{ printf "http://%s:8000/moderations" (include "noka.serviceName" (dict "root" . "name" "bff")) }}
+      {{- else }}
+      # `${env.X:=}` resolves empty when the env var is unset, so
+      # deploy-time overrides work without chart changes.
+      moderation_endpoint: ${env.MODERATION_ENDPOINT:=}
+      {{- end }}
+      persistence:
+        agent_state:
+          namespace: agents
+          backend: kv_default
+        responses:
+          table_name: responses
+          backend: sql_default
+          max_write_queue_size: 10000
+          num_writers: 4
+  tool_runtime:
+  - provider_id: brave-search
+    provider_type: remote::brave-search
+    config:
+      api_key: ${env.BRAVE_SEARCH_API_KEY:=}
+      max_results: 3
+  - provider_id: tavily-search
+    provider_type: remote::tavily-search
+    config:
+      api_key: ${env.TAVILY_SEARCH_API_KEY:=}
+      max_results: 3
+  - provider_id: model-context-protocol
+    provider_type: remote::model-context-protocol
+  batches:
+  - provider_id: reference
+    provider_type: inline::reference
+    config:
+      sqlstore:
+        table_name: batches
+        backend: sql_default
+storage:
+  backends:
+    kv_default:
+      type: kv_sqlite
+      db_path: ${env.SQLITE_STORE_DIR:=~/.llama/distributions/starter}/kvstore.db
+    sql_default:
+      type: sql_sqlite
+      db_path: ${env.SQLITE_STORE_DIR:=~/.llama/distributions/starter}/sql_store.db
+  stores:
+    metadata:
+      namespace: registry
+      backend: kv_default
+    inference:
+      table_name: inference_store
+      backend: sql_default
+      max_write_queue_size: 10000
+      num_writers: 4
+    conversations:
+      table_name: openai_conversations
+      backend: sql_default
+registered_resources:
+  models:
+  - metadata: {}
+    model_id: {{ if $eval }}${env.NOKA_EVAL_MODEL}{{ else }}{{ .Values.serving.modelId }}{{ end }}
+    provider_id: noka-llm
+    model_type: llm
+  # Static embedding registration: the provider's own list_models()
+  # is not consulted for validation (the inline provider hardcodes
+  # nomic; the remote provider is unreachable while downloading), so
+  # the configured model must be registered explicitly — OGX's
+  # startup check on vector_stores.default_embedding_model resolves
+  # against this table.
+  - metadata:
+      embedding_dimension: {{ .Values.embedding.dimension }}
+    model_id: {{ if $eval }}${env.NOKA_EVAL_EMBEDDING_MODEL}{{ else }}{{ .Values.embedding.modelId }}{{ end }}
+    provider_id: {{ if $eval }}sentence-transformers{{ else }}{{ $embeddingProviderId }}{{ end }}
+    model_type: embedding
+  vector_dbs: []
+  datasets: []
+  scoring_fns: []
+  benchmarks: []
+  tool_groups:
+  - toolgroup_id: builtin::websearch
+    provider_id: tavily-search
+server:
+  port: 8321
+telemetry:
+  enabled: {{ not $eval }}
+vector_stores:
+  default_provider_id: pgvector
+  default_embedding_model:
+    provider_id: {{ if $eval }}sentence-transformers{{ else }}{{ $embeddingProviderId }}{{ end }}
+    model_id: {{ if $eval }}${env.NOKA_EVAL_EMBEDDING_MODEL}{{ else }}{{ .Values.embedding.modelId }}{{ end }}
+{{- end -}}
+{{- end -}}
 {{- if index .Values "ogx-ai" "enabled" }}
 {{- /* Embedding provider guards: a typo'd provider would render the chart
        with no embedding server (OGX registration still passes — the
@@ -69,188 +241,9 @@ metadata:
     app.kubernetes.io/part-of: {{ .Chart.Name }}
 data:
   config.yaml: |
-    version: 2
-    image_name: starter
-    apis:
-      - batches
-      - file_processors
-      - files
-      - inference
-      - responses
-      - tool_runtime
-      - vector_io
-    providers:
-      inference:
-      - provider_id: noka-llm
-        provider_type: remote::vllm
-        config:
-          base_url: {{ $llmBaseUrl }}
-          api_token: {{ index .Values "ogx-ai" "models" "noka-llm" "apiToken" | default "fake" }}
-          max_tokens: {{ index .Values "ogx-ai" "models" "noka-llm" "maxTokens" | default 4096 }}
-          tls_verify: {{ index .Values "ogx-ai" "models" "noka-llm" "tlsVerify" | default false }}
-      {{- if .Values.pipelines.enabled }}
-      # Tuned-checkpoint provider for the pipeline's eval legs: the
-      # fixed-name bridge Service that per-run eval endpoints repoint at
-      # each run's InferenceService (packages/bootstrap eval_endpoints.py).
-      # Inert outside a pipeline run — remote providers are lazy, so no
-      # connection is made to the (often nonexistent) bridge until a
-      # request routes through it.
-      - provider_id: noka-llm-tuned
-        provider_type: remote::vllm
-        config:
-          base_url: http://noka-tuned-llm:80/v1
-          api_token: fake
-          max_tokens: {{ index .Values "ogx-ai" "models" "noka-llm" "maxTokens" | default 4096 }}
-          tls_verify: false
-      {{- end }}
-      {{- if eq .Values.embedding.provider "vllm" }}
-      # Embedding provider (embedding.provider: vllm): the chart's vLLM
-      # `--runner pooling` Deployment (embedding-vllm.yaml), reached over
-      # its OpenAI-compatible /v1/embeddings API. Registered statically
-      # below, so OGX starts and validates while the server is still
-      # downloading weights (provider listing errors are swallowed by the
-      # routing table; the seed job retries until the server is up).
-      - provider_id: embedding-vllm
-        provider_type: remote::vllm
-        config:
-          base_url: {{ printf "http://%s:80/v1" (include "noka.serviceName" (dict "root" . "name" "embedding-vllm")) }}
-          api_token: fake
-          tls_verify: false
-      {{- else }}
-      # Embedding provider (default): the inline sentence-transformers
-      # provider — the model (embedding.modelId) loads in-process on CPU.
-      - provider_id: sentence-transformers
-        provider_type: inline::sentence-transformers
-      {{- end }}
-      vector_io:
-      - provider_id: pgvector
-        provider_type: remote::pgvector
-        config:
-          host: ${env.POSTGRES_HOST:=pgvector}
-          port: ${env.POSTGRES_PORT:=5432}
-          db: ${env.POSTGRES_DBNAME:=rag_blueprint}
-          user: ${env.POSTGRES_USER:=postgres}
-          password: ${env.POSTGRES_PASSWORD:=rag_password}
-          persistence:
-            namespace: vector_io::pgvector
-            backend: kv_default
-      file_processors:
-      - provider_id: auto
-        provider_type: inline::auto
-        config:
-          # clean_text would collapse whitespace runs and drop blank
-          # lines before chunking; the seed job's pre-chunked uploads
-          # (static single-chunk strategy, bootstrap.seed_corpus
-          # ATTACH_CHUNKING_STRATEGY) must land byte-exact, so it is off.
-          clean_text: false
-      files:
-      - provider_id: meta-reference-files
-        provider_type: inline::localfs
-        config:
-          storage_dir: ${env.FILES_STORAGE_DIR:=~/.llama/distributions/starter/files}
-          metadata_store:
-            table_name: files_metadata
-            backend: sql_default
-      responses:
-      - provider_id: builtin
-        provider_type: inline::builtin
-        config:
-          {{- if .Values.guardrails.enabled }}
-          # OpenAI-compatible moderations adapter on the BFF,
-          # translating to NeMo Guardrails /v1/checks. OGX only moderates
-          # requests whose body sets guardrails: true (the BFF adds it).
-          moderation_endpoint: {{ printf "http://%s:8000/moderations" (include "noka.serviceName" (dict "root" . "name" "bff")) }}
-          {{- else }}
-          # `${env.X:=}` resolves empty when the env var is unset, so
-          # deploy-time overrides work without chart changes.
-          moderation_endpoint: ${env.MODERATION_ENDPOINT:=}
-          {{- end }}
-          persistence:
-            agent_state:
-              namespace: agents
-              backend: kv_default
-            responses:
-              table_name: responses
-              backend: sql_default
-              max_write_queue_size: 10000
-              num_writers: 4
-      tool_runtime:
-      - provider_id: brave-search
-        provider_type: remote::brave-search
-        config:
-          api_key: ${env.BRAVE_SEARCH_API_KEY:=}
-          max_results: 3
-      - provider_id: tavily-search
-        provider_type: remote::tavily-search
-        config:
-          api_key: ${env.TAVILY_SEARCH_API_KEY:=}
-          max_results: 3
-      - provider_id: model-context-protocol
-        provider_type: remote::model-context-protocol
-      batches:
-      - provider_id: reference
-        provider_type: inline::reference
-        config:
-          sqlstore:
-            table_name: batches
-            backend: sql_default
-    storage:
-      backends:
-        kv_default:
-          type: kv_sqlite
-          db_path: ${env.SQLITE_STORE_DIR:=~/.llama/distributions/starter}/kvstore.db
-        sql_default:
-          type: sql_sqlite
-          db_path: ${env.SQLITE_STORE_DIR:=~/.llama/distributions/starter}/sql_store.db
-      stores:
-        metadata:
-          namespace: registry
-          backend: kv_default
-        inference:
-          table_name: inference_store
-          backend: sql_default
-          max_write_queue_size: 10000
-          num_writers: 4
-        conversations:
-          table_name: openai_conversations
-          backend: sql_default
-    registered_resources:
-      models:
-      - metadata: {}
-        model_id: {{ .Values.serving.modelId }}
-        provider_id: noka-llm
-        model_type: llm
-      # Static embedding registration: the provider's own list_models()
-      # is not consulted for validation (the inline provider hardcodes
-      # nomic; the remote provider is unreachable while downloading), so
-      # the configured model must be registered explicitly — OGX's
-      # startup check on vector_stores.default_embedding_model resolves
-      # against this table.
-      - metadata:
-          embedding_dimension: {{ .Values.embedding.dimension }}
-        model_id: {{ .Values.embedding.modelId }}
-        provider_id: {{ $embeddingProviderId }}
-        model_type: embedding
-      {{- if .Values.pipelines.enabled }}
-      - metadata: {}
-        model_id: {{ .Values.osft.baseModel | default .Values.serving.modelId | quote }}
-        provider_id: noka-llm-tuned
-        model_type: llm
-      {{- end }}
-      vector_dbs: []
-      datasets: []
-      scoring_fns: []
-      benchmarks: []
-      tool_groups:
-      - toolgroup_id: builtin::websearch
-        provider_id: tavily-search
-    server:
-      port: 8321
-    telemetry:
-      enabled: true
-    vector_stores:
-      default_provider_id: pgvector
-      default_embedding_model:
-        provider_id: {{ $embeddingProviderId }}
-        model_id: {{ .Values.embedding.modelId }}
+    {{- include "noka.ogxRunConfig" (dict "root" . "llmBaseUrl" $llmBaseUrl "embeddingProviderId" $embeddingProviderId "evaluation" false) | trim | nindent 4 }}
+  {{- if .Values.pipelines.enabled }}
+  eval-config.yaml: |
+    {{- include "noka.ogxRunConfig" (dict "root" . "llmBaseUrl" $llmBaseUrl "embeddingProviderId" $embeddingProviderId "evaluation" true) | trim | nindent 4 }}
+  {{- end }}
 {{- end }}

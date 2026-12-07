@@ -1,0 +1,350 @@
+"""Freeze the inputs for a promotion-capable three-way evaluation."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import UUID
+
+import httpx
+from common.chat_prompt import DEFAULT_SYSTEM_PROMPT
+
+from evals.fixtures import load_contrast_questions, load_off_topic_questions, load_questions
+
+SCHEMA_VERSION = 1
+RUBRIC_VERSION = "noka-three-way-v1"
+FIXTURE_LOADERS = {
+    "noc": ("noc_questions.jsonl", load_questions),
+    "off_topic": ("off_topic_questions.jsonl", load_off_topic_questions),
+    "contrast": ("contrast_questions.jsonl", load_contrast_questions),
+}
+MCQ_TASKS = ("telecom_qa", "oranbench_qa")
+MCQ_SAMPLE_COUNT = 50
+GPU_RESOURCE = "nvidia.com/gpu"
+STORAGE_RESOURCE = "ephemeral-storage"
+GIT_REVISION = re.compile(r"[0-9a-f]{40}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+HTTP_RETRIES = 1
+PROBE_TIMEOUT_SECONDS = 30
+IMAGE_DIGEST = re.compile(r"(?:[^\s]+@)?sha256:[0-9a-f]{64}")
+WORKSPACE_EVAL_DIR = Path(__file__).resolve().parents[2]
+IMAGE_EVAL_DIR = Path("/app")
+DEFAULT_EVAL_DIR = (
+    WORKSPACE_EVAL_DIR if (WORKSPACE_EVAL_DIR / "fixtures").is_dir() else IMAGE_EVAL_DIR
+)
+
+
+class PreflightError(ValueError):
+    """Safe validation message for operator configuration errors."""
+
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def read_object(path: Path) -> dict:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError(f"{path.name} must contain a JSON object")
+    return document
+
+
+def write_json(path: Path, document: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def verified_fixtures(inputs: dict, directory: Path) -> dict[str, list[dict]]:
+    expected, fixtures = _load_fixture_bundle(directory)
+    if not all(inputs["fixtures"].get(key) == metadata for key, metadata in expected.items()):
+        raise ValueError("fixture files do not match the frozen manifest")
+    return fixtures
+
+
+def _load_fixture_bundle(directory: Path) -> tuple[dict, dict]:
+    metadata, fixtures = {}, {}
+    for fixture_set, (filename, loader) in FIXTURE_LOADERS.items():
+        path = directory / filename
+        rows = loader(path)
+        if not rows:
+            raise ValueError(f"{fixture_set} fixture set is empty")
+        fixtures[fixture_set] = rows
+        metadata[fixture_set] = {
+            "sha256": sha256_file(path),
+            "ids": [row["id"] for row in rows],
+        }
+    metadata["noc"]["answerable_ids"] = [
+        row["id"] for row in fixtures["noc"] if not row["unanswerable"]
+    ]
+    if not metadata["noc"]["answerable_ids"]:
+        raise ValueError("no answerable NOC fixtures")
+    return metadata, fixtures
+
+
+def service_url(value: str, *, openai_base: bool = False) -> str:
+    parsed = urlsplit(value)
+    allowed_path = "/v1" if openai_base else ""
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path.rstrip("/") != allowed_path
+    ):
+        raise ValueError("endpoint must be an absolute HTTP(S) service URL with the expected path")
+    return value.rstrip("/")
+
+
+def verify_independent_judge(
+    judge: dict, base_model: str, predictor_urls: list[str], predictor_models: list[str]
+) -> None:
+    judge_name = judge["model"].split("/")[-1].casefold()
+    evaluated_names = {model.split("/")[-1].casefold() for model in (base_model, *predictor_models)}
+    judge_host = urlsplit(judge["url"]).hostname.split(".")[0]
+    predictor_hosts = {urlsplit(url).hostname.split(".")[0] for url in predictor_urls}
+    if (
+        judge_name in evaluated_names
+        or judge_host in predictor_hosts
+        or judge_host.startswith(("noka-eval-base-", "noka-eval-osft-"))
+    ):
+        raise ValueError("judge must be independent of the evaluated model and endpoints")
+
+
+def _required_env(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise PreflightError(f"{name} is required")
+    return value
+
+
+def _configured_identity(url_env: str, model_env: str, revision_env: str) -> dict:
+    return {
+        "url": service_url(_required_env(url_env), openai_base=True),
+        "model": _required_env(model_env),
+        "revision": _required_env(revision_env),
+    }
+
+
+def configured_judge() -> dict:
+    return _configured_identity("EVAL_JUDGE_URL", "EVAL_JUDGE_MODEL", "EVAL_JUDGE_REVISION")
+
+
+def configured_embedding() -> dict:
+    return _configured_identity(
+        "EVAL_EMBEDDING_API_URL", "EVAL_EMBEDDING_MODEL", "EVAL_EMBEDDING_REVISION"
+    )
+
+
+def verify_judge_endpoint(judge: dict) -> None:
+    headers = {"Authorization": f"Bearer {os.getenv('EVAL_JUDGE_API_KEY') or 'EMPTY'}"}
+    with httpx.Client(
+        timeout=PROBE_TIMEOUT_SECONDS,
+        transport=httpx.HTTPTransport(retries=HTTP_RETRIES),
+    ) as client:
+        response = client.get(f"{judge['url']}/models", headers=headers)
+        response.raise_for_status()
+    models = response.json().get("data", [])
+    if not any(model.get("id") == judge["model"] for model in models):
+        raise ValueError("independent judge does not advertise the configured model")
+
+
+def build_judge(judge: dict) -> tuple:
+    from evals.judge import (
+        KNOWLEDGE_GAP_GUIDELINE,
+        REFUSAL_GUIDELINE,
+        Correctness,
+        Guidelines,
+        _configure_model,
+    )
+
+    # The legacy CLI accepts a student fallback when URL/model are absent. Pass
+    # the validated independent settings explicitly in the W-03 path.
+    model = _configure_model(judge["url"], judge["model"])
+    return (
+        Correctness(model=model),
+        Guidelines(model=model, name="refusal", guidelines=REFUSAL_GUIDELINE),
+        Guidelines(model=model, name="knowledge_gap", guidelines=KNOWLEDGE_GAP_GUIDELINE),
+    )
+
+
+def _probe_judge(judge: dict) -> None:
+    from evals.judge import _passed
+
+    verify_judge_endpoint(judge)
+    correctness, *_ = build_judge(judge)
+    reference = "The BGP hold timer detects neighbor loss."
+    feedback = correctness(
+        inputs={"request": "What is the role of the BGP hold timer?"},
+        outputs=reference,
+        expectations={"expected_response": reference},
+    )
+    if not _passed(feedback, "preflight"):
+        raise ValueError("independent judge failed the known-answer probe")
+
+
+def _profile_object(raw: str, option: str) -> dict:
+    try:
+        profile = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise PreflightError(f"{option} must be a JSON object") from error
+    if not isinstance(profile, dict):
+        raise PreflightError(f"{option} must be a JSON object")
+    return profile
+
+
+def _qualified_resources(raw_resources: str) -> None:
+    resources = _profile_object(raw_resources, "--serving-resources-json")
+    for phase in ("base", "candidate"):
+        profile = resources.get(phase)
+        if not isinstance(profile, dict):
+            raise PreflightError(f"missing {phase} serving resource profile")
+        _qualified_budget(profile.get("requests"), f"{phase}.requests")
+        _qualified_budget(profile.get("limits"), f"{phase}.limits")
+
+
+def _qualified_budget(budget: object, name: str) -> None:
+    if not isinstance(budget, dict):
+        raise PreflightError(f"missing {name} resource budget")
+    gpu_count = budget.get(GPU_RESOURCE)
+    if type(gpu_count) not in (int, str) or str(gpu_count) != "1":
+        raise PreflightError(f"{name}.{GPU_RESOURCE} must equal 1")
+    storage = budget.get(STORAGE_RESOURCE)
+    if type(storage) not in (int, str) or str(storage).strip() in {"", "0"}:
+        raise PreflightError(f"{name}.{STORAGE_RESOURCE} must specify a nonzero storage budget")
+
+
+def _immutable_inputs(args: argparse.Namespace) -> dict:
+    mcq_revision = _required_env("EVAL_MCQ_REVISION")
+    if not GIT_REVISION.fullmatch(args.base_revision) or not GIT_REVISION.fullmatch(mcq_revision):
+        raise PreflightError("base model and MCQ dataset revisions must be immutable commit hashes")
+    corpus = urlsplit(args.corpus_manifest_uri)
+    if corpus.scheme != "s3" or not corpus.netloc or not corpus.path.strip("/"):
+        raise PreflightError("corpus manifest URI must identify an S4 object")
+    if not SHA256.fullmatch(args.corpus_manifest_sha256):
+        raise PreflightError("corpus manifest requires a SHA-256 digest")
+    image_digests = _profile_object(
+        _required_env("EVAL_IMAGE_DIGESTS_JSON"), "EVAL_IMAGE_DIGESTS_JSON"
+    )
+    if (
+        not isinstance(image_digests, dict)
+        or not image_digests
+        or not all(
+            isinstance(digest, str) and IMAGE_DIGEST.fullmatch(digest)
+            for digest in image_digests.values()
+        )
+    ):
+        raise PreflightError("the comparison requires pinned image digests")
+    return {
+        "mcq": {
+            "revision": mcq_revision,
+            "sample_counts": dict.fromkeys(MCQ_TASKS, MCQ_SAMPLE_COUNT),
+        },
+        "corpus_manifest_uri": args.corpus_manifest_uri,
+        "corpus_manifest_sha256": args.corpus_manifest_sha256,
+        "image_digests": image_digests,
+    }
+
+
+def _full_inputs(args: argparse.Namespace) -> dict:
+    _qualified_resources(args.serving_resources_json)
+    _qualified_rag(args.rag_profile_json)
+    frozen_sources = _immutable_inputs(args)
+    fixture_metadata, _ = _load_fixture_bundle(args.fixtures_dir)
+    judge, embedding = configured_judge(), configured_embedding()
+    verify_independent_judge(judge, args.base_model, [], [])
+    _probe_judge(judge)
+    return {
+        **frozen_sources,
+        "fixtures": fixture_metadata,
+        "judge": judge,
+        "embedding": embedding,
+        "rubric_version": RUBRIC_VERSION,
+        "system_prompt": os.getenv("EVAL_CHAT_SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT,
+    }
+
+
+def _qualified_rag(raw_profile: str) -> None:
+    profile = _profile_object(raw_profile, "--rag-profile-json")
+    required = (
+        "database_image",
+        "ogx_image",
+        "guardrails_url",
+        "guardrails_config_id",
+        "embedding_model",
+        "ogx_storage",
+        "database_storage",
+        "database_secret",
+        "retrieval_probe_query",
+        "bff_resources",
+        "ogx_resources",
+        "database_resources",
+        "embedding_dimension",
+        "bff_model_timeout_seconds",
+        "bff_max_output_tokens",
+    )
+    missing = [field for field in required if not profile.get(field)]
+    if missing:
+        raise PreflightError(f"missing RAG profile settings: {', '.join(missing)}")
+    model = profile["embedding_model"]
+    if not isinstance(model, str) or not model.startswith("sentence-transformers/"):
+        raise PreflightError(
+            "RAG embedding_model must use the CPU inline sentence-transformers provider"
+        )
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--base-model", required=True)
+    parser.add_argument("--base-revision", default="")
+    parser.add_argument("--dataset-s3-key", default="")
+    parser.add_argument(
+        "--evaluate-reused-dataset", type=str.lower, choices=("true", "false"), default="false"
+    )
+    parser.add_argument("--corpus-manifest-uri", default="")
+    parser.add_argument("--corpus-manifest-sha256", default="")
+    parser.add_argument("--serving-resources-json", default="{}")
+    parser.add_argument("--rag-profile-json", default="{}")
+    parser.add_argument("--fixtures-dir", type=Path, default=DEFAULT_EVAL_DIR / "fixtures")
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--evaluate-output", type=Path, required=True)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    try:
+        run_id = str(UUID(args.run_id))
+        if run_id != args.run_id:
+            raise PreflightError("run ID must be a lowercase, hyphenated UUID")
+        evaluate = not args.dataset_s3_key or args.evaluate_reused_dataset == "true"
+        manifest = {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": run_id,
+            "base_model": args.base_model,
+            "base_revision": args.base_revision,
+        }
+        if evaluate:
+            manifest.update(_full_inputs(args))
+        write_json(args.output, manifest)
+        args.evaluate_output.parent.mkdir(parents=True, exist_ok=True)
+        args.evaluate_output.write_text("true" if evaluate else "false", encoding="utf-8")
+    except PreflightError as error:
+        print(f"Evaluation preflight failed: {error}", file=sys.stderr)
+        return 1
+    except Exception as error:
+        # Providers may include fixture or credential details in exceptions.
+        print(f"Evaluation preflight failed ({type(error).__name__})", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

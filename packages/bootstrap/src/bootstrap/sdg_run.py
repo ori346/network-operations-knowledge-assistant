@@ -125,6 +125,7 @@ def run_sdg(
     client=None,
     teacher=None,
     run_flows=None,
+    output_key: str = SDG_OUTPUT_S3_KEY,
 ) -> dict[str, int]:
     """Generate sdg_output.jsonl from the FT dataset; returns per-flow row counts.
 
@@ -159,7 +160,7 @@ def run_sdg(
     empty_flows = [flow_name for flow_name, count in counts.items() if count == 0]
     if empty_flows:
         raise SdgError(
-            f"refusing to overwrite s3://{settings.bucket}/{SDG_OUTPUT_S3_KEY} "
+            f"refusing to overwrite s3://{settings.bucket}/{output_key} "
             f"with a partial SDG output (zero rows from: {', '.join(empty_flows)})"
         )
     minimum_rows = max(1, math.floor(seed_count * MIN_FLOW_OUTPUT_RATIO))
@@ -170,7 +171,7 @@ def run_sdg(
     ]
     if thin_flows:
         raise SdgError(
-            f"refusing to overwrite s3://{settings.bucket}/{SDG_OUTPUT_S3_KEY} "
+            f"refusing to overwrite s3://{settings.bucket}/{output_key} "
             f"with a partial SDG output (flows below the "
             f"{MIN_FLOW_OUTPUT_RATIO:.0%} seed-row floor: {', '.join(thin_flows)}; "
             f"the teacher's completions were mostly unparseable or "
@@ -183,19 +184,19 @@ def run_sdg(
             degenerate_flows.append(f"{flow_name} ({degenerate_rows} of {len(flow_rows)} rows)")
     if degenerate_flows:
         raise SdgError(
-            f"refusing to overwrite s3://{settings.bucket}/{SDG_OUTPUT_S3_KEY} "
+            f"refusing to overwrite s3://{settings.bucket}/{output_key} "
             f"with degenerate SDG output (blank {'/'.join(REQUIRED_GENERATED_COLUMNS)} "
             f"in: {', '.join(degenerate_flows)})"
         )
     rows = [_to_messages_row(row) for flow_rows in generated.values() for row in flow_rows]
     body = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
-    client.put_object(Bucket=settings.bucket, Key=SDG_OUTPUT_S3_KEY, Body=body)
+    client.put_object(Bucket=settings.bucket, Key=output_key, Body=body)
     logger.info(
         "wrote %d SDG rows (%d flows) to s3://%s/%s",
         len(rows),
         len(generated),
         settings.bucket,
-        SDG_OUTPUT_S3_KEY,
+        output_key,
     )
     return counts
 
@@ -248,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         settings = S4Settings.from_env()
         key = reuse_dataset(args.reuse_key, settings, s4_client(settings))
     else:
-        for flow, count in run_sdg().items():
+        for flow, count in run_sdg(output_key=args.generated_key).items():
             print(f"{flow} -> {count}")
         key = args.generated_key
     if args.output_key_path:

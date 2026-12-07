@@ -8,7 +8,7 @@ from contextlib import aclosing
 from anyio import CancelScope
 
 from noka_bff.services.guardrails_client import GuardrailsUnavailableError
-from noka_bff.services.ogx_client import OgxUnavailableError
+from noka_bff.services.ogx_client import EVENT_RETRIEVED_CONTEXTS, OgxUnavailableError
 from noka_bff.services.sessions import ROLE_ASSISTANT, ROLE_USER
 
 logger = logging.getLogger(__name__)
@@ -18,6 +18,10 @@ EVENT_DELTA = "delta"
 EVENT_CITATIONS = "citations"
 EVENT_DONE = "done"
 EVENT_PING = "ping"
+EVENT_EVAL_EVIDENCE = "eval_evidence"
+EVAL_OK = "ok"
+EVAL_POLICY_REFUSAL = "policy_refusal"
+EVAL_ERROR = "error"
 
 # SSE keepalive: silent streams get cut by intermediaries with idle timeouts
 # (OpenShift router 30s default, VPNs/proxies ~60s); a ping every 15s keeps
@@ -68,7 +72,7 @@ class ChatService:
         self._guardrails = guardrails
 
     async def stream_chat_events(
-        self, message: str, session_id: str | None
+        self, message: str, session_id: str | None, eval_request_id: str | None = None
     ) -> AsyncGenerator[dict, None]:
         if not session_id or (
             self._settings.guardrails_enabled and not self._sessions.exists(session_id)
@@ -80,7 +84,7 @@ class ChatService:
             DEP_MODEL: bool(self._settings.ogx_model),
             DEP_VECTOR_STORE: await self._ogx.vector_store_ready(),
         }
-        stream = self._chat_response(session_id, message, checks)
+        stream = self._chat_response(session_id, message, checks, eval_request_id)
         try:
             async for event in stream:
                 yield event
@@ -90,13 +94,17 @@ class ChatService:
             OgxUnavailableError,
             TimeoutError,
         ) as error:
-            for event in self._failure_events(checks, error):
+            for event in self._failure_events(checks, error, eval_request_id):
                 yield event
         finally:
             await stream.aclose()
 
     async def _chat_response(
-        self, session_id: str, message: str, checks: dict[str, bool]
+        self,
+        session_id: str,
+        message: str,
+        checks: dict[str, bool],
+        eval_request_id: str | None,
     ) -> AsyncGenerator[dict, None]:
         if self._settings.guardrails_enabled:
             message = await self._approved_input(message)
@@ -104,12 +112,14 @@ class ChatService:
             raise ModerationBlockedError(BLOCKED_REPLY)
         self._sessions.append(session_id, {"role": ROLE_USER, "content": message})
         if not checks[DEP_MODEL]:
-            for event in self._terminal_reply(checks, FALLBACK_REPLY):
+            for event in self._terminal_reply(checks, FALLBACK_REPLY, eval_request_id, EVAL_ERROR):
                 yield event
             return
 
         assistant_text, citations = [], []
-        stream = self._keepalive_wrapped(self._response_events(self._messages(session_id)))
+        stream = self._keepalive_wrapped(
+            self._response_events(self._messages(session_id), eval_request_id)
+        )
         async with aclosing(stream):
             async for event in stream:
                 if event["type"] == EVENT_DELTA:
@@ -124,9 +134,11 @@ class ChatService:
                 "citations": citations,
             }
             self._sessions.append(session_id, answer)
-        yield {"type": EVENT_DONE, "model": self._settings.ogx_model, "deps": build_deps(checks)}
+        yield _done_event(checks, self._settings.ogx_model, eval_request_id, EVAL_OK)
 
-    async def _response_events(self, messages: list[dict]) -> AsyncGenerator[dict, None]:
+    async def _response_events(
+        self, messages: list[dict], eval_request_id: str | None
+    ) -> AsyncGenerator[dict, None]:
         if not self._settings.guardrails_enabled:
             async with aclosing(self._ogx.stream_chat(messages)) as stream:
                 async for event in stream:
@@ -136,7 +148,7 @@ class ChatService:
         # Keepalives continue during buffering and review. The first model
         # text is sent only after the moderator approves the entire reply.
         async with asyncio.timeout(self._settings.model_timeout_seconds):
-            answer, citations = await self._collect_output(messages)
+            answer, citations, contexts = await self._collect_output(messages, eval_request_id)
         citation_text = _citation_text(citations)
         candidate = "\n".join([answer, *citation_text])
         approved = await self._guardrails.moderate_text(candidate)
@@ -146,16 +158,41 @@ class ChatService:
         approved_answer = answer if citation_text else approved
         if _utf8_size(approved_answer) > MAX_GUARDED_OUTPUT_BYTES:
             raise GuardrailsUnavailableError("approved reply exceeds output budget")
+        if eval_request_id:
+            await self._approve_contexts(contexts)
         if approved_answer:
             yield {"type": EVENT_DELTA, "text": approved_answer}
         if citations:
             yield {"type": EVENT_CITATIONS, "citations": citations}
+        if eval_request_id:
+            yield {
+                "type": EVENT_EVAL_EVIDENCE,
+                "request_id": eval_request_id,
+                "retrieved_contexts": contexts,
+            }
 
-    async def _collect_output(self, messages: list[dict]) -> tuple[str, list[dict]]:
+    async def _approve_contexts(self, contexts: list[str] | None) -> None:
+        if contexts is None:
+            raise OgxUnavailableError("OGX returned no evaluation retrieval telemetry")
+        if not contexts:
+            return
+        payload = "\n".join(contexts)
+        if await self._guardrails.moderate_text(payload) != payload:
+            raise GuardrailsUnavailableError("retrieval evidence was not approved verbatim")
+
+    async def _collect_output(
+        self, messages: list[dict], eval_request_id: str | None
+    ) -> tuple[str, list[dict], list[str] | None]:
         fragments: list[str] = []
         citations: list[dict] = []
+        contexts: list[str] | None = None
         output_bytes = 0
-        async with aclosing(self._ogx.stream_chat(messages)) as stream:
+        stream = (
+            self._ogx.stream_chat(messages, include_eval_evidence=True)
+            if eval_request_id
+            else self._ogx.stream_chat(messages)
+        )
+        async with aclosing(stream):
             async for event in stream:
                 if event["type"] == EVENT_DELTA:
                     output_bytes += _utf8_size(event["text"])
@@ -166,9 +203,12 @@ class ChatService:
                         _utf8_size(value) + 1 for value in _citation_text(new_citations)
                     )
                     citations.extend(new_citations)
+                elif event["type"] == EVENT_RETRIEVED_CONTEXTS:
+                    contexts = event["contexts"]
+                    output_bytes += sum(_utf8_size(context) + 1 for context in contexts)
                 if output_bytes > MAX_GUARDED_OUTPUT_BYTES:
                     raise OgxUnavailableError("OGX reply exceeds output budget")
-        return "".join(fragments), citations
+        return "".join(fragments), citations, contexts
 
     def _messages(self, session_id: str) -> list[dict]:
         history = self._sessions.history(session_id)
@@ -206,21 +246,34 @@ class ChatService:
         return await self._guardrails.moderate_text(message)
 
     @staticmethod
-    def _terminal_reply(checks: dict[str, bool], reply: str) -> list[dict]:
+    def _terminal_reply(
+        checks: dict[str, bool], reply: str, eval_request_id: str | None, status: str
+    ) -> list[dict]:
         return [
             {"type": EVENT_DELTA, "text": reply},
-            {"type": EVENT_DONE, "model": None, "deps": build_deps(checks)},
+            _done_event(checks, None, eval_request_id, status),
         ]
 
-    def _failure_events(self, checks: dict[str, bool], error: Exception) -> list[dict]:
+    def _failure_events(
+        self, checks: dict[str, bool], error: Exception, eval_request_id: str | None
+    ) -> list[dict]:
         if isinstance(error, ModerationBlockedError):
-            return self._terminal_reply(checks, str(error))
+            return self._terminal_reply(checks, str(error), eval_request_id, EVAL_POLICY_REFUSAL)
         if isinstance(error, GuardrailsUnavailableError):
             checks[DEP_GUARDRAILS] = False
         else:
             checks[DEP_MODEL] = False
             checks[DEP_OGX] = False
-        return self._terminal_reply(checks, FALLBACK_REPLY)
+        return self._terminal_reply(checks, FALLBACK_REPLY, eval_request_id, EVAL_ERROR)
+
+
+def _done_event(
+    checks: dict[str, bool], model: str | None, request_id: str | None, status: str
+) -> dict:
+    event = {"type": EVENT_DONE, "model": model, "deps": build_deps(checks)}
+    if request_id:
+        event.update(request_id=request_id, eval_status=status)
+    return event
 
 
 def _citation_text(citations: list[dict]) -> list[str]:

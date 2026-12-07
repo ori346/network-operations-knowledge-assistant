@@ -233,7 +233,7 @@ def gate_inputs_from_metrics(
 ) -> tuple[float | None, dict[str, float], dict[str, float] | None]:
     """Split a flat MLflow metric dict into composite-gate inputs.
 
-    Metric names may carry a task/provider prefix (EvalHub jobs log
+    Metric names may carry a task prefix (the eval logger writes
     ``<prefix>/<metric>``, e.g. ``telecom_qa/acc`` or ``ragas/faithfulness``);
     the bare name after the last ``/`` is what is matched (an unprefixed
     name is its own bare name). MCQ accuracy keeps the file-mode loader's

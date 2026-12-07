@@ -358,7 +358,7 @@ def test_cli_run_sdg_dispatches_and_prints_results(monkeypatch, capsys):
     from bootstrap import sdg_run
     from bootstrap.__main__ import main
 
-    monkeypatch.setattr(sdg_run, "run_sdg", lambda: {"flow-a.yaml": 3})
+    monkeypatch.setattr(sdg_run, "run_sdg", lambda **kwargs: {"flow-a.yaml": 3})
 
     exit_code = main(["run-sdg"])
 

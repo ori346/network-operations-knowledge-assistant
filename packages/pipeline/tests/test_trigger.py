@@ -47,6 +47,21 @@ def test_parse_params_rejects_malformed_pair():
         parse_params(["epochs"])
 
 
+def test_parse_params_preserves_evaluation_types():
+    digest = "0" * 64
+    assert parse_params(
+        [
+            "evaluate-reused-dataset=true",
+            "wait-for-teacher-release=false",
+            f"corpus-manifest-sha256={digest}",
+        ]
+    ) == {
+        "evaluate_reused_dataset": True,
+        "wait_for_teacher_release": False,
+        "corpus_manifest_sha256": digest,
+    }
+
+
 def test_trigger_submits_the_run(stub_client):
     result = trigger(
         host="https://ds-pipeline.example",

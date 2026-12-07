@@ -41,6 +41,9 @@ spec:
       - noka_osft.train
     args:
       - --base-model={{ .Values.osft.baseModel | default .Values.serving.modelId }}
+      {{- with .Values.osft.baseRevision }}
+      - {{ printf "--base-revision=%s" . | quote }}
+      {{- end }}
       - --train-data-path=s3://{{ .Values.bootstrap.bucket }}/{{ .Values.osft.trainDataS3Key }}
       - --output-dir=/scratch/output/model
       - --unfreeze-rank-ratio={{ .Values.osft.unfreezeRankRatio }}

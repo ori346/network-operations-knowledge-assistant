@@ -8,6 +8,7 @@ import tempfile
 from dataclasses import asdict
 from pathlib import Path
 
+from common.checkpoint_manifest import write_manifest
 from common.s4 import S4Settings
 
 from noka_osft.checkpoint_store import (
@@ -94,12 +95,31 @@ def run_training(config: TrainConfig) -> Path | None:
 
 def _resolve_model_source(config: TrainConfig, work_dir: Path, settings: S4Settings) -> str:
     resume = config.resume_from_checkpoint
-    if not resume.startswith("s3://"):
-        return resume or config.base_model
-    staged = work_dir / "resume"
-    logger.info("staging resume checkpoint %s to %s", resume, staged)
-    download_checkpoint(resume, staged, settings=settings)
-    return str(staged)
+    if resume.startswith("s3://"):
+        staged = work_dir / "resume"
+        logger.info("staging resume checkpoint %s to %s", resume, staged)
+        download_checkpoint(resume, staged, settings=settings)
+        _verify_parent(staged, config)
+        return str(staged)
+    if resume:
+        _verify_parent(Path(resume), config)
+        return resume
+    if config.base_revision:
+        from huggingface_hub import snapshot_download
+
+        return snapshot_download(config.base_model, revision=config.base_revision)
+    return config.base_model
+
+
+def _verify_parent(parent: Path, config: TrainConfig) -> None:
+    if not config.base_revision:
+        return
+    metadata = json.loads((parent / METADATA_FILENAME).read_bytes())
+    if (metadata.get("base_model"), metadata.get("base_revision")) != (
+        config.base_model,
+        config.base_revision,
+    ):
+        raise ValueError("parent checkpoint does not match the pinned training base")
 
 
 def _prepare_dataset(model_path: str, samples_path: Path, data_path: Path, limit: int) -> int:
@@ -184,6 +204,8 @@ def _publish_checkpoint(
     (checkpoint / METADATA_FILENAME).write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
     )
+    if config.base_revision:
+        write_manifest(checkpoint)
     checkpoint.rename(output_dir)
     _upload_or_keep_local(config, settings, output_dir)
 

@@ -1,14 +1,14 @@
 """Promotion gate CLI: combine lm-eval + RAGAS + judge results, exit 1 below threshold.
 
-Two input modes:
+Input modes:
 
     evals-gate --lm-eval eval-results/lm-eval/results.json \
         --ragas eval-results/ragas.json [--judge eval-results/judge.json]
     evals-gate --experiment noka-evals [--run-name evals-<runId>]
+    evals-gate --comparison-dir comparison --output gate.json
 
 The file mode reads the local JSON artifacts the custom harness wrote; the
-experiment mode reads a finished run of a platform-MLflow experiment
-(where RHOAI Evaluation Hub logs its scores) via MLFLOW_TRACKING_URI /
+experiment mode reads a finished run of a platform-MLflow experiment via MLFLOW_TRACKING_URI /
 MLFLOW_WORKSPACE — the latest one, or the one tagged ``--run-name`` (the
 in-cluster eval job passes the runId it just logged, so a concurrent run
 in the experiment is never scored) — see ``common.mlflow``.
@@ -35,9 +35,11 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 from common.mlflow import MlflowEvalsClient, MlflowResultsError
 
+from evals.comparison_gate import comparison_report, write_report
 from evals.composite import (
     JUDGE_CORRECTNESS_THRESHOLD,
     JUDGE_REFUSAL_THRESHOLD,
@@ -69,6 +71,7 @@ def main(argv: list[str] | None = None) -> int:
         "--experiment",
         help="platform-MLflow experiment name (MLflow mode; latest finished run)",
     )
+    inputs.add_argument("--comparison-dir", type=Path, help="Three-way scored artifact directory")
     parser.add_argument(
         "--run-name",
         default=None,
@@ -87,10 +90,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--composite-threshold",
         type=float,
-        default=os.environ.get(COMPOSITE_THRESHOLD_ENV, PASS_THRESHOLD),
         help="Minimum composite score (defaults to 0.70)",
     )
     args = parser.parse_args(argv)
+    if args.comparison_dir is not None:
+        if not args.output:
+            parser.error("--comparison-dir requires --output")
+        if args.ragas or args.judge or args.run_name or args.composite_threshold is not None:
+            parser.error("--comparison-dir cannot use single-configuration gate options")
+        return _comparison(args.comparison_dir, Path(args.output))
+    if args.composite_threshold is None:
+        try:
+            args.composite_threshold = float(
+                os.environ.get(COMPOSITE_THRESHOLD_ENV, PASS_THRESHOLD)
+            )
+        except ValueError:
+            parser.error("--composite-threshold must be a number")
     if not 0 <= args.composite_threshold <= 1:
         parser.error("--composite-threshold must be between 0 and 1")
 
@@ -170,6 +185,17 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as error:
             print(f"ERROR: cannot write report to {args.output}: {error}", file=sys.stderr)
             return 1
+    return 0 if report["passed"] else 1
+
+
+def _comparison(directory: Path, output: Path) -> int:
+    report = comparison_report(directory)
+    try:
+        write_report(output, report)
+    except OSError as error:
+        print(f"ERROR: cannot write comparison report to {output}: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, indent=2))
     return 0 if report["passed"] else 1
 
 

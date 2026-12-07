@@ -17,6 +17,9 @@
 {{- if not (contains $checkpointAnchor $manifest) }}
 {{- fail (printf "chart/files/pipeline-manifest.yaml was compiled for a different base model: %q (osft.baseModel / serving.modelId) does not match the manifest's checkpoint prefix — re-run `make pipelines-compile` and commit the result" $baseModel) }}
 {{- end }}
+{{- if ne (regexMatch "(?m)^ *- --registry-required$" $manifest) .Values.mlflow.enabled }}
+{{- fail "compiled pipeline registry requirement differs from mlflow.enabled — re-run make pipelines-compile with these values" }}
+{{- end }}
 {{- /* Embedding staleness guard: compile bakes the OGX embedding
        identifier into the pipeline's EVAL_EMBEDDING_MODEL env, so a
        deploy-time embedding.provider/modelId override that skips
@@ -66,13 +69,7 @@
 {{- end }}
 {{- $mode := include "noka.kserveDeploymentMode" . }}
 {{- $rendered := $manifest | replace "NAMESPACE" .Release.Namespace }}
-{{- /* RawDeployment is the bootstrap default. Omitting the argument keeps
-       existing bootstrap images working until they can be rebuilt. */}}
-{{- if eq $mode "RawDeployment" }}
-{{- $rendered = regexReplaceAll $modeLine $rendered "" }}
-{{- else }}
 {{- $rendered = replace $modeArg (printf "--kserve-deployment-mode=%s" $mode) $rendered }}
-{{- end }}
 {{- $rendered = include "noka.rewriteServiceUrls" (dict "root" . "url" $rendered) }}
 {{ $rendered }}
 {{- end }}

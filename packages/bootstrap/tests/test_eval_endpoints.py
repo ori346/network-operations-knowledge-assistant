@@ -1,310 +1,327 @@
-"""Per-run eval endpoint tests: manifest shape, readiness wait, teardown (no cluster)."""
+"""Exercise phased eval orchestration without access to a cluster."""
+
+import json
+from copy import deepcopy
+from dataclasses import replace
+from urllib.parse import urlparse
 
 import pytest
-from bootstrap.eval_endpoints import (
-    BRIDGE_SERVICE_NAME,
-    DEFAULT_VLLM_ARGS,
-    EvalEndpointError,
-    bring_up,
-    build_bff_deployment,
-    build_bff_service,
-    build_bridge_service,
-    build_inference_service,
-    eval_bff_name,
-    eval_llm_name,
-    tear_down,
-)
-from bootstrap.eval_endpoints import (
-    main as eval_endpoints_main,
+from bootstrap import eval_endpoints as endpoints
+from bootstrap.eval_manifests import (
+    RUN_LABEL,
+    EvalRun,
+    PredictorProfile,
+    bff_deployment,
+    database_deployment,
+    ogx_deployment,
+    predictor_manifest,
 )
 
-from tests.fake_k8s import FakeK8sServer, patch_k8s
+RUN = EvalRun("8da24666-feb3-411a-b354-fa9333a78670")
+OTHER = EvalRun("8da24666-feb3-411a-b354-fa9333a78671")
+BASE_REVISION = "a" * 40
+MANIFEST_DIGEST = "b" * 64
+INPUTS = {
+    "schema_version": 1,
+    "run_id": RUN.run_id,
+    "base_model": "openai/gpt-oss-20b",
+    "base_revision": BASE_REVISION,
+    "system_prompt": "Use evidence from the network runbooks.",
+}
+CANDIDATE = {
+    "schema_version": 1,
+    "run_id": RUN.run_id,
+    "base_model": INPUTS["base_model"],
+    "base_revision": BASE_REVISION,
+    "manifest_sha256": MANIFEST_DIGEST,
+    "raw_uri": f"s3://models/checkpoints/pipeline-{RUN.run_id}",
+}
+PROFILE = PredictorProfile(
+    "vllm:tested",
+    "bootstrap:tested",
+    resources={
+        "requests": {"nvidia.com/gpu": "1", "ephemeral-storage": "25Gi"},
+        "limits": {"nvidia.com/gpu": "1", "ephemeral-storage": "30Gi"},
+    },
+    node_selector={"nvidia.com/gpu.product": "NVIDIA-L40S"},
+    tolerations=[{"key": "g6e-gpu", "operator": "Exists"}],
+    vllm_args=["--max-model-len", "32768"],
+    kserve_mode="Standard",
+    hf_token_secret="hf-token",
+    s4_env=[],
+)
+RAG_PROFILE = {
+    "ogx_image": "ogx:tested",
+    "database_image": "pgvector:tested",
+    "database_secret": "pgvector",
+    "guardrails_url": "http://guardrails:8000",
+    "guardrails_config_id": "default",
+    "embedding_model": "sentence-transformers/org/embedding",
+    "embedding_dimension": 768,
+    "ogx_storage": "12Gi",
+    "database_storage": "8Gi",
+    "ogx_resources": {"requests": {"cpu": "500m", "memory": "2Gi"}},
+    "database_resources": {"requests": {"cpu": "500m", "memory": "1Gi"}},
+    "bff_resources": {"requests": {"cpu": "250m", "memory": "256Mi"}},
+    "retrieval_probe_query": "How can a BGP session flap be diagnosed?",
+    "bff_model_timeout_seconds": 300,
+    "bff_max_output_tokens": 4096,
+    "system_prompt": INPUTS["system_prompt"],
+}
 
-RUN_ID = "r1"
-BASE_MODEL = "openai/gpt-oss-20b"
 
+class Cluster:
+    namespace = "noka"
 
-class StubClient:
-    """Apply/get/delete double driving bring_up/tear_down tests."""
+    def __init__(self):
+        self.objects = {}
+        self.deleted = []
 
-    def __init__(self, statuses: dict | None = None) -> None:
-        self.applied: list[dict] = []
-        self.deleted: list[tuple[str, str]] = []
-        # `is not None`, not truthiness: tests hand in an initially-empty
-        # dict that a later poll mutates — `or {}` would fork it.
-        self.statuses = statuses if statuses is not None else {}
+    def create(self, manifest):
+        key = (manifest["kind"], manifest["metadata"]["name"])
+        record = deepcopy(manifest)
+        record["metadata"]["uid"] = f"uid-{key[1]}"
+        if key in self.objects:
+            return None
+        self.objects[key] = record
+        return record
 
-    def apply(self, manifest: dict) -> dict:
-        self.applied.append(manifest)
-        return manifest
+    def get(self, kind, name):
+        return self.objects.get((kind, name))
 
-    def get(self, kind: str, name: str) -> dict | None:
-        status = self.statuses.get((kind, name))
-        return {"kind": kind, "metadata": {"name": name}, "status": status} if status else None
+    def list(self, kind, *, label_selector):
+        search = [part.split("=", 1) for part in label_selector.split(",")]
+        return [
+            record
+            for (entry_kind, _), record in self.objects.items()
+            if entry_kind == kind
+            and all(
+                record["metadata"].get("labels", {}).get(label) == value for label, value in search
+            )
+        ]
 
-    def delete(self, kind: str, name: str) -> bool:
+    def delete(self, kind, name, *, uid):
+        assert self.get(kind, name)["metadata"]["uid"] == uid
         self.deleted.append((kind, name))
-        return True
+        self.objects.pop((kind, name))
 
 
-def build_manifests(**overrides) -> list[dict]:
-    defaults = dict(
-        run_id=RUN_ID,
-        bootstrap_image="registry/noka-bootstrap:dev",
-        vllm_image="vllm/vllm-openai:v0.11.1",
-        base_model=BASE_MODEL,
-        checkpoint_s3_uri="s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-r1",
-        bucket="noka-artifacts",
+@pytest.mark.parametrize("phase,candidate", [("base", None), ("candidate", CANDIDATE)])
+def test_predictor_phase_pins_exact_source(phase, candidate):
+    manifest = predictor_manifest(RUN, phase, INPUTS, candidate, PROFILE)
+    assert manifest["metadata"]["name"] == RUN.predictor(phase)
+    assert manifest["metadata"]["labels"]["networking.kserve.io/visibility"] == "cluster-local"
+    assert manifest["metadata"]["annotations"]["serving.kserve.io/deploymentMode"] == "Standard"
+    serving = manifest["spec"]["predictor"]
+    assert serving["minReplicas"] == serving["maxReplicas"] == 1
+    assert serving["nodeSelector"] == PROFILE.node_selector
+    assert serving["volumes"][0]["emptyDir"]["sizeLimit"] == "30Gi"
+    args = serving["containers"][0]["args"]
+    if candidate:
+        assert args[0] == "/model"
+        init = serving["initContainers"][0]
+        assert init["command"][-1] == "fetch-eval-checkpoint"
+        assert init["args"] == [
+            "--uri",
+            CANDIDATE["raw_uri"],
+            "--manifest-sha256",
+            MANIFEST_DIGEST,
+            "--destination",
+            "/model",
+        ]
+        assert "nvidia.com/gpu" not in init["resources"]["limits"]
+    else:
+        assert args[:3] == [INPUTS["base_model"], "--revision", BASE_REVISION]
+        assert "initContainers" not in serving
+
+
+def test_requires_bounded_single_gpu_profile():
+    with pytest.raises(ValueError, match="one GPU and bounded ephemeral storage"):
+        replace(PROFILE, resources={})
+    with pytest.raises(ValueError, match="run-owned"):
+        replace(PROFILE, vllm_args=["--revision=mutable"])
+
+
+def test_two_concurrent_runs_have_distinct_private_predictor_selectors():
+    for phase in ("base", "candidate"):
+        assert RUN.model_url(phase) != OTHER.model_url(phase)
+        assert RUN.predictor_selector(phase) != OTHER.predictor_selector(phase)
+        assert len(RUN.predictor_selector(phase)["app"]) <= 63
+
+
+def test_rag_private_dependencies_use_same_candidate():
+    bff = bff_deployment(RUN, "bff:tested", INPUTS["base_model"], "noc-corpus", RAG_PROFILE)
+    ogx = ogx_deployment(RUN, INPUTS["base_model"], RAG_PROFILE)
+    database = database_deployment(RUN, RAG_PROFILE)
+    values = {entry["name"]: entry.get("value") for entry in _container(bff)["env"]}
+    assert values["OGX_BASE_URL"] == RUN.ogx_url
+    assert values["MODEL_HEALTH_URL"] == RUN.model_url("candidate") + "/health"
+    assert values["GUARDRAILS_ENABLED"] == values["EVAL_EVIDENCE_ENABLED"] == "true"
+    assert values["CHAT_SYSTEM_PROMPT"] == INPUTS["system_prompt"]
+    ogx_values = {entry["name"]: entry.get("value") for entry in _container(ogx)["env"]}
+    assert ogx_values["NOKA_EVAL_PREDICTOR_URL"] == RUN.model_url("candidate") + "/v1"
+    assert ogx_values["POSTGRES_HOST"] == RUN.name("db")
+    assert ogx_values["NOKA_EVAL_EMBEDDING_MODEL"] == "org/embedding"
+    assert all(item.get("valueFrom") for item in _container(database)["env"][:3])
+    assert database["spec"]["template"]["spec"]["volumes"][1]["emptyDir"]["sizeLimit"] == "8Gi"
+
+
+def _container(deployment):
+    return deployment["spec"]["template"]["spec"]["containers"][0]
+
+
+def test_owned_create_refuses_collision_and_drift():
+    cluster = Cluster()
+    own = predictor_manifest(RUN, "base", INPUTS, None, PROFILE)
+    endpoints._create_owned(cluster, own, RUN, "base")
+    endpoints._create_owned(
+        cluster, predictor_manifest(RUN, "base", INPUTS, None, PROFILE), RUN, "base"
     )
-    defaults.update(overrides)
-    isvc = build_inference_service(**defaults)
-    return [
-        isvc,
-        build_bridge_service(RUN_ID),
-        build_bff_deployment(
-            run_id=RUN_ID,
-            bff_image="registry/noka-bff:dev",
-            base_model=BASE_MODEL,
-            vector_store_name="noc-corpus",
-        ),
-        build_bff_service(RUN_ID),
-    ]
-
-
-def test_inference_service_shape():
-    isvc = build_manifests()[0]
-
-    assert isvc["metadata"]["name"] == "noka-eval-llm-r1"
-    assert isvc["metadata"]["annotations"] == {"serving.kserve.io/deploymentMode": "RawDeployment"}
-    predictor = isvc["spec"]["predictor"]
-    # RawDeployment requires the serving container name.
-    assert predictor["containers"][0]["name"] == "kserve-container"
-    args = predictor["containers"][0]["args"]
-    assert predictor["containers"][0]["command"] == ["vllm", "serve"]
-    assert args[:3] == ["/model", "--served-model-name", BASE_MODEL]
-    assert args[3:] == ["--port", "8080", "--enable-tokenizer-info-endpoint", *DEFAULT_VLLM_ARGS]
-
-
-def test_standard_deployment_keeps_predictor_and_bridge_contract():
-    isvc, bridge, *_ = build_manifests(deployment_mode="Standard")
-
-    assert isvc["metadata"]["annotations"] == {"serving.kserve.io/deploymentMode": "Standard"}
-    assert isvc["spec"]["predictor"]["containers"][0]["name"] == "kserve-container"
-    assert bridge["spec"]["selector"] == {"app": f"isvc.{isvc['metadata']['name']}-predictor"}
-
-
-def test_inference_service_default_args_are_overridable():
-    """A non-gpt-oss base model passes its own args (--tool-call-parser openai
-    is model-specific; hardcoding it would break every other model)."""
-    isvc = build_manifests(vllm_args=["--max-model-len", "4096"])[0]
-    assert isvc["spec"]["predictor"]["containers"][0]["args"][6:] == ["--max-model-len", "4096"]
-
-
-def test_inference_service_fetches_checkpoint_from_s4():
-    isvc = build_manifests()[0]
-    init = isvc["spec"]["predictor"]["initContainers"][0]
-    assert init["command"] == ["python", "-m", "bootstrap", "fetch-checkpoint"]
-    assert init["args"] == [
-        "s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-r1",
-        "/model",
-    ]
-    env = {entry["name"]: entry for entry in init["env"]}
-    assert env["S4_BUCKET"]["value"] == "noka-artifacts"
-    assert env["S4_ACCESS_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "s4-credentials"
-    # The fetched weights land on the volume the serving container reads.
-    volumes = isvc["spec"]["predictor"]["volumes"]
-    assert volumes == [{"name": "model", "emptyDir": {}}]
-    server = isvc["spec"]["predictor"]["containers"][0]
-    assert (
-        init["volumeMounts"] == server["volumeMounts"] == [{"name": "model", "mountPath": "/model"}]
-    )
-
-
-def test_inference_service_tolerations_passthrough():
-    tolerations = [{"key": "nvidia.com/gpu", "effect": "NoSchedule", "operator": "Exists"}]
-    isvc = build_manifests(tolerations=tolerations)[0]
-    assert isvc["spec"]["predictor"]["tolerations"] == tolerations
-
-
-def test_bridge_service_selects_this_runs_predictor_pods():
-    bridge = build_bridge_service(RUN_ID)
-
-    assert bridge["metadata"]["name"] == BRIDGE_SERVICE_NAME
-    # KServe raw-mode predictor pods carry the app: isvc.<name>-predictor label.
-    assert bridge["spec"]["selector"] == {"app": "isvc.noka-eval-llm-r1-predictor"}
-    assert bridge["spec"]["ports"] == [{"port": 80, "targetPort": 8080, "name": "http"}]
-
-
-def test_eval_llm_name_fits_kserve_labels_and_hostnames():
-    run_id = "8da24666-feb3-411a-b354-fa9333a78670"
-    name = eval_llm_name(run_id)
-    selector = build_bridge_service(run_id)["spec"]["selector"]["app"]
-    assert selector == f"isvc.{name}-predictor"
-    assert len(selector) <= 63
-    assert len(f"{name}-predictor-noka-test-dev") <= 63
-
-
-def test_bff_deployment_targets_tuned_provider():
-    deployment = build_manifests()[2]
-
-    assert deployment["metadata"]["name"] == "noka-eval-bff-r1"
-    env = {
-        entry["name"]: entry["value"]
-        for entry in deployment["spec"]["template"]["spec"]["containers"][0]["env"]
-    }
-    # Shared OGX (retrieval against the real corpus store), tuned generation.
-    assert env["OGX_BASE_URL"] == "http://ogx-ai:8321"
-    assert env["OGX_MODEL"] == f"noka-llm-tuned/{BASE_MODEL}"
-    assert env["OGX_VECTOR_STORE_NAME"] == "noc-corpus"
-    assert env["MODEL_HEALTH_URL"] == f"http://{BRIDGE_SERVICE_NAME}/health"
-
-
-def test_bff_service_selects_the_deployment():
-    service = build_manifests()[3]
-    assert service["metadata"]["name"] == "noka-eval-bff-r1"
-    assert service["spec"]["selector"] == {"app": "noka-eval-bff-r1"}
-    assert service["spec"]["ports"][0]["port"] == 8000
-
-
-def ready_status(kind: str) -> dict:
-    condition_type = "Ready" if kind == "InferenceService" else "Available"
-    return {"conditions": [{"type": condition_type, "status": "True"}]}
-
-
-def test_bring_up_applies_then_waits_for_readiness():
-    client = StubClient(
-        statuses={
-            ("InferenceService", eval_llm_name(RUN_ID)): ready_status("InferenceService"),
-            ("Deployment", eval_bff_name(RUN_ID)): ready_status("Deployment"),
-        }
-    )
-    manifests = build_manifests()
-
-    bring_up(client, manifests, timeout_seconds=30, clock=lambda: 0.0, sleep=lambda seconds: None)
-
-    assert [manifest["metadata"]["name"] for manifest in client.applied] == [
-        "noka-eval-llm-r1",
-        BRIDGE_SERVICE_NAME,
-        "noka-eval-bff-r1",
-        "noka-eval-bff-r1",
-    ]
-
-
-def test_bring_up_polls_until_ready():
-    """First poll: not ready. Second poll: ready — exactly two get calls."""
-    statuses: dict = {}
-    client = StubClient(statuses=statuses)
-    manifests = build_manifests()
-    polls = [0]
-
-    def advance(_seconds: float) -> None:
-        polls[0] += 1
-        if polls[0] >= 2:
-            statuses[("InferenceService", eval_llm_name(RUN_ID))] = ready_status("InferenceService")
-            statuses[("Deployment", eval_bff_name(RUN_ID))] = ready_status("Deployment")
-
-    bring_up(client, manifests, timeout_seconds=30, clock=lambda: 0.0, sleep=advance)
-
-    assert polls[0] == 2
-
-
-def test_bring_up_times_out_when_never_ready():
-    client = StubClient()
-    manifests = build_manifests()
-    now = [0.0]
-
-    def advancing_clock() -> float:
-        now[0] += 10.0
-        return now[0]
-
-    with pytest.raises(EvalEndpointError, match="not ready after"):
-        bring_up(
-            client, manifests, timeout_seconds=5, clock=advancing_clock, sleep=lambda seconds: None
+    with pytest.raises(endpoints.EvalEndpointError, match="differs from the run manifest"):
+        endpoints._create_owned(
+            cluster,
+            predictor_manifest(RUN, "base", INPUTS, None, replace(PROFILE, image="wrong")),
+            RUN,
+            "base",
         )
+    current = cluster.get("InferenceService", RUN.predictor("base"))
+    current["metadata"]["labels"][RUN_LABEL] = OTHER.run_id
+    with pytest.raises(endpoints.EvalEndpointError, match="not owned"):
+        endpoints._create_owned(cluster, own, RUN, "base")
 
 
-def test_teardown_deletes_all_run_objects():
-    client = StubClient()
+def test_teardown_cleans_only_this_run_and_waits_for_gpu_pods(monkeypatch):
+    cluster = Cluster()
+    for run in (RUN, OTHER):
+        cluster.create(predictor_manifest(run, "base", INPUTS, None, PROFILE))
+    app = RUN.predictor_selector("base")["app"]
+    cluster.create({"kind": "Pod", "metadata": {"name": "old-pod", "labels": {"app": app}}})
 
-    tear_down(client, RUN_ID)
+    def finish_teardown(_seconds):
+        cluster.objects.pop(("Pod", "old-pod"))
 
-    assert client.deleted == [
-        ("InferenceService", "noka-eval-llm-r1"),
-        ("Service", BRIDGE_SERVICE_NAME),
-        ("Service", "noka-eval-bff-r1"),
-        ("Deployment", "noka-eval-bff-r1"),
-    ]
+    monkeypatch.setattr(endpoints.time, "sleep", finish_teardown)
+    endpoints._down(cluster, RUN, "base", endpoints.time.monotonic() + 5)
 
-
-def test_cli_up_requires_source_flags(monkeypatch):
-    patch_k8s(monkeypatch, FakeK8sServer("noka"))
-
-    with pytest.raises(SystemExit) as excinfo:
-        eval_endpoints_main(["up", "--run-id", "r1"])
-
-    assert excinfo.value.code == 2
+    assert cluster.deleted == [("InferenceService", RUN.predictor("base"))]
+    assert cluster.get("InferenceService", OTHER.predictor("base"))
 
 
-def test_cli_applies_standard_mode(monkeypatch):
-    server = FakeK8sServer("noka")
-    patch_k8s(monkeypatch, server)
-    monkeypatch.setattr("bootstrap.eval_endpoints._ready", lambda *args: True)
+def test_teardown_rejects_service_owned_by_other_run():
+    cluster = Cluster()
+    svc_name = urlparse(RUN.model_url("base")).hostname
+    cluster.create(
+        {"kind": "Service", "metadata": {"name": svc_name, "labels": OTHER.labels("base")}}
+    )
+    with pytest.raises(endpoints.EvalEndpointError, match="unowned"):
+        endpoints._down(cluster, RUN, "base", endpoints.time.monotonic() + 5)
+    assert cluster.get("Service", svc_name)
 
-    exit_code = eval_endpoints_main(
+
+def test_cli_rag_verifies_source_and_publishes_endpoint_identity(tmp_path, monkeypatch):
+    def artifact(name, payload):
+        path = tmp_path / name
+        path.write_text(json.dumps(payload))
+        return str(path)
+
+    out = tmp_path / "out" / "endpoints.json"
+    monkeypatch.setattr(endpoints, "K8sClient", Cluster)
+    monkeypatch.setattr(endpoints, "_predictor_ready", lambda *_args: True)
+    monkeypatch.setattr(endpoints, "_owned_deployment_ready", lambda *_args: True)
+    monkeypatch.setattr(endpoints, "_seed_rag", lambda *_args: None)
+    monkeypatch.setattr(endpoints, "_probe_rag", lambda *_args: True)
+    monkeypatch.setattr(endpoints, "_rag_config", lambda *_args: [])
+    rc = endpoints.main(
         [
             "up",
+            "--phase",
+            "rag",
+            "--inputs",
+            artifact("inputs.json", INPUTS),
+            "--candidate",
+            artifact("candidate.json", CANDIDATE),
             "--run-id",
-            RUN_ID,
-            "--base-model",
-            BASE_MODEL,
-            "--checkpoint-s3-uri",
-            "s3://noka-artifacts/checkpoints/model/run",
-            "--bootstrap-image",
-            "registry/bootstrap:test",
+            RUN.run_id,
+            "--output",
+            str(out),
+            "--predictor-endpoints",
+            artifact(
+                "predictor.json",
+                endpoints._record(RUN, "candidate", INPUTS, CANDIDATE),
+            ),
             "--bff-image",
-            "registry/bff:test",
-            "--kserve-deployment-mode=Standard",
+            "bff:tested",
+            "--rag-profile-json",
+            json.dumps(RAG_PROFILE),
         ]
     )
-
-    assert exit_code == 0
-    isvc = server.objects[("InferenceService", eval_llm_name(RUN_ID))]
-    assert isvc["metadata"]["annotations"]["serving.kserve.io/deploymentMode"] == "Standard"
-
-
-def test_cli_down_exits_zero(monkeypatch):
-    server = FakeK8sServer("noka")
-    patch_k8s(monkeypatch, server)
-
-    exit_code = eval_endpoints_main(["down", "--run-id", "r1"])
-
-    assert exit_code == 0
+    assert rc == 0
+    report = json.loads(out.read_text())
+    assert report["candidate_manifest_sha256"] == MANIFEST_DIGEST
+    assert report["bff_url"] == RUN.bff_url
 
 
-@pytest.mark.parametrize("terminal", [False, True])
-def test_development_teardown_only_removes_an_unfinished_run_trainer(monkeypatch, terminal):
-    server = FakeK8sServer("noka")
-    patch_k8s(monkeypatch, server)
-    trainer = ("TrainJob", f"osft-train-{RUN_ID}")
-    bridge = ("Service", BRIDGE_SERVICE_NAME)
-    server.objects[trainer] = {
-        "metadata": {"labels": {"noka-pipeline-run": RUN_ID}},
-        "status": {"conditions": [{"type": "Complete", "status": str(terminal)}]},
-    }
-    server.objects[bridge] = {}
-
-    assert (
-        eval_endpoints_main(
-            [
-                "down",
-                "--run-id",
-                RUN_ID,
-                "--cleanup-trainer",
-                "--development-dataset",
-                "sdg/sdg_output.jsonl",
-            ]
-        )
-        == 0
+def test_only_current_predictor_pod_can_make_service_ready(monkeypatch):
+    cluster = Cluster()
+    isvc = cluster.create(predictor_manifest(RUN, "base", INPUTS, None, PROFILE))
+    isvc["status"] = {"conditions": [{"type": "Ready", "status": "True"}]}
+    deployment_name = RUN.predictor("base") + "-predictor"
+    controller = cluster.create(
+        {
+            "kind": "Deployment",
+            "metadata": {
+                "name": deployment_name,
+                "ownerReferences": [_owner(isvc)],
+                "annotations": {endpoints.KUBERNETES_REVISION: "2"},
+            },
+        }
     )
-    assert bridge in server.objects
-    assert (trainer in server.objects) == terminal
+    replica = cluster.create(
+        {
+            "kind": "ReplicaSet",
+            "metadata": {
+                "name": "ready-replica",
+                "ownerReferences": [_owner(controller)],
+                "annotations": {endpoints.KUBERNETES_REVISION: "1"},
+            },
+        }
+    )
+    pod = cluster.create(
+        {
+            "kind": "Pod",
+            "metadata": {"name": "ready-pod", "ownerReferences": [_owner(replica)]},
+        }
+    )
+    cluster.create(
+        {
+            "kind": "EndpointSlice",
+            "metadata": {
+                "name": "base-service-ready",
+                "labels": {"kubernetes.io/service-name": RUN.name("base-svc")},
+            },
+            "endpoints": [
+                {
+                    "conditions": {"ready": True},
+                    "targetRef": {
+                        "kind": "Pod",
+                        "name": "ready-pod",
+                        "uid": pod["metadata"]["uid"],
+                    },
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(endpoints, "_serves_model", lambda *_args: True)
+    with pytest.raises(endpoints.EvalEndpointError, match="current predictor"):
+        endpoints._predictor_ready(cluster, RUN, "base", INPUTS["base_model"])
+    replica["metadata"]["annotations"][endpoints.KUBERNETES_REVISION] = "2"
+    assert endpoints._predictor_ready(cluster, RUN, "base", INPUTS["base_model"])
+
+
+def _owner(resource):
+    return {
+        "kind": resource["kind"],
+        "name": resource["metadata"]["name"],
+        "uid": resource["metadata"]["uid"],
+        "controller": True,
+    }

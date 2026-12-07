@@ -4,8 +4,8 @@ metadata:
   name: noka-fine-tuning
   namespace: NAMESPACE
 spec:
-  description: SDG -> OSFT TrainJob -> per-run eval endpoints -> evals + promotion
-    gate -> MLflow registry promotion
+  description: SDG -> OSFT -> sequential base and candidate evaluation -> checkpoint
+    admission
   displayName: NOKA fine-tuning chain
 ---
 apiVersion: pipelines.kubeflow.org/v2beta1
@@ -14,8 +14,8 @@ metadata:
   name: noka-fine-tuning-0.1.0
   namespace: NAMESPACE
 spec:
-  description: SDG -> OSFT TrainJob -> per-run eval endpoints -> evals + promotion
-    gate -> MLflow registry promotion
+  description: SDG -> OSFT -> sequential base and candidate evaluation -> checkpoint
+    admission
   displayName: noka-fine-tuning-0.1.0
   pipelineName: noka-fine-tuning
   pipelineSpec:
@@ -23,51 +23,511 @@ spec:
       comp-condition-2:
         dag:
           tasks:
-            eval-endpoints-up:
-              cachingOptions: {}
+            condition-branches-3:
               componentRef:
-                name: comp-eval-endpoints-up
-              taskInfo:
-                name: eval-endpoints-up
-            evals:
-              cachingOptions: {}
-              componentRef:
-                name: comp-evals
+                name: comp-condition-branches-3
               dependentTasks:
-              - eval-endpoints-up
+              - eval-gate
+              - verify-candidate
+              inputs:
+                artifacts:
+                  pipelinechannel--eval-gate-gate_report:
+                    taskOutputArtifact:
+                      outputArtifactKey: gate_report
+                      producerTask: eval-gate
+                  pipelinechannel--verify-candidate-candidate:
+                    taskOutputArtifact:
+                      outputArtifactKey: candidate
+                      producerTask: verify-candidate
+                parameters:
+                  pipelinechannel--eval-gate-verdict:
+                    taskOutputParameter:
+                      outputParameterKey: verdict
+                      producerTask: eval-gate
+                  pipelinechannel--eval-preflight-evaluate:
+                    componentInputParameter: pipelinechannel--eval-preflight-evaluate
               taskInfo:
-                name: evals
+                name: condition-branches-3
+            eval-collect:
+              cachingOptions: {}
+              componentRef:
+                name: comp-eval-collect
+              dependentTasks:
+              - predictor-up
+              inputs:
+                artifacts:
+                  endpoints:
+                    taskOutputArtifact:
+                      outputArtifactKey: endpoints
+                      producerTask: predictor-up
+                  inputs:
+                    componentInputArtifact: pipelinechannel--eval-preflight-inputs
+                parameters:
+                  leg:
+                    runtimeValue:
+                      constant: base
+              taskInfo:
+                name: Collect base
+            eval-collect-2:
+              cachingOptions: {}
+              componentRef:
+                name: comp-eval-collect-2
+              dependentTasks:
+              - predictor-up-2
+              inputs:
+                artifacts:
+                  endpoints:
+                    taskOutputArtifact:
+                      outputArtifactKey: endpoints
+                      producerTask: predictor-up-2
+                  inputs:
+                    componentInputArtifact: pipelinechannel--eval-preflight-inputs
+                parameters:
+                  leg:
+                    runtimeValue:
+                      constant: osft
+              taskInfo:
+                name: Collect osft
+            eval-collect-3:
+              cachingOptions: {}
+              componentRef:
+                name: comp-eval-collect-3
+              dependentTasks:
+              - rag-up
+              inputs:
+                artifacts:
+                  endpoints:
+                    taskOutputArtifact:
+                      outputArtifactKey: endpoints
+                      producerTask: rag-up
+                  inputs:
+                    componentInputArtifact: pipelinechannel--eval-preflight-inputs
+                parameters:
+                  leg:
+                    runtimeValue:
+                      constant: osft-rag
+              taskInfo:
+                name: Collect osft-rag
+            eval-endpoints-down-2:
+              cachingOptions: {}
+              componentRef:
+                name: comp-eval-endpoints-down-2
+              dependentTasks:
+              - verify-candidate
+              inputs:
+                parameters:
+                  phase:
+                    runtimeValue:
+                      constant: trainer
+              taskInfo:
+                name: eval-endpoints-down-2
+            eval-endpoints-down-3:
+              cachingOptions: {}
+              componentRef:
+                name: comp-eval-endpoints-down-3
+              dependentTasks:
+              - eval-collect
+              inputs:
+                parameters:
+                  phase:
+                    runtimeValue:
+                      constant: base
+              taskInfo:
+                name: eval-endpoints-down-3
+            eval-endpoints-down-4:
+              cachingOptions: {}
+              componentRef:
+                name: comp-eval-endpoints-down-4
+              dependentTasks:
+              - eval-collect-3
+              inputs:
+                parameters:
+                  phase:
+                    runtimeValue:
+                      constant: candidate
+              taskInfo:
+                name: eval-endpoints-down-4
+            eval-gate:
+              cachingOptions: {}
+              componentRef:
+                name: comp-eval-gate
+              dependentTasks:
+              - eval-score
+              inputs:
+                artifacts:
+                  comparison:
+                    taskOutputArtifact:
+                      outputArtifactKey: comparison
+                      producerTask: eval-score
+              taskInfo:
+                name: eval-gate
+            eval-score:
+              cachingOptions: {}
+              componentRef:
+                name: comp-eval-score
+              dependentTasks:
+              - eval-collect
+              - eval-collect-2
+              - eval-collect-3
+              - eval-endpoints-down-4
+              - verify-candidate
+              inputs:
+                artifacts:
+                  base:
+                    taskOutputArtifact:
+                      outputArtifactKey: responses
+                      producerTask: eval-collect
+                  candidate:
+                    taskOutputArtifact:
+                      outputArtifactKey: candidate
+                      producerTask: verify-candidate
+                  inputs:
+                    componentInputArtifact: pipelinechannel--eval-preflight-inputs
+                  osft:
+                    taskOutputArtifact:
+                      outputArtifactKey: responses
+                      producerTask: eval-collect-2
+                  osft_rag:
+                    taskOutputArtifact:
+                      outputArtifactKey: responses
+                      producerTask: eval-collect-3
+              taskInfo:
+                name: eval-score
+            predictor-up:
+              cachingOptions: {}
+              componentRef:
+                name: comp-predictor-up
+              dependentTasks:
+              - eval-endpoints-down-2
+              - verify-candidate
+              inputs:
+                artifacts:
+                  candidate:
+                    taskOutputArtifact:
+                      outputArtifactKey: candidate
+                      producerTask: verify-candidate
+                  inputs:
+                    componentInputArtifact: pipelinechannel--eval-preflight-inputs
+                parameters:
+                  phase:
+                    runtimeValue:
+                      constant: base
+              taskInfo:
+                name: Serve base
+            predictor-up-2:
+              cachingOptions: {}
+              componentRef:
+                name: comp-predictor-up-2
+              dependentTasks:
+              - eval-endpoints-down-3
+              - verify-candidate
+              inputs:
+                artifacts:
+                  candidate:
+                    taskOutputArtifact:
+                      outputArtifactKey: candidate
+                      producerTask: verify-candidate
+                  inputs:
+                    componentInputArtifact: pipelinechannel--eval-preflight-inputs
+                parameters:
+                  phase:
+                    runtimeValue:
+                      constant: candidate
+              taskInfo:
+                name: Serve OSFT
+            rag-up:
+              cachingOptions: {}
+              componentRef:
+                name: comp-rag-up
+              dependentTasks:
+              - eval-collect-2
+              - predictor-up-2
+              - verify-candidate
+              inputs:
+                artifacts:
+                  candidate:
+                    taskOutputArtifact:
+                      outputArtifactKey: candidate
+                      producerTask: verify-candidate
+                  inputs:
+                    componentInputArtifact: pipelinechannel--eval-preflight-inputs
+                  predictor_endpoints:
+                    taskOutputArtifact:
+                      outputArtifactKey: endpoints
+                      producerTask: predictor-up-2
+              taskInfo:
+                name: Serve and seed OSFT+RAG
+            verify-candidate:
+              cachingOptions: {}
+              componentRef:
+                name: comp-verify-candidate
+              inputs:
+                artifacts:
+                  inputs:
+                    componentInputArtifact: pipelinechannel--eval-preflight-inputs
+              taskInfo:
+                name: Verify candidate artifact
+        inputDefinitions:
+          artifacts:
+            pipelinechannel--eval-preflight-inputs:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+          parameters:
+            pipelinechannel--eval-preflight-evaluate:
+              parameterType: STRING
+      comp-condition-4:
+        dag:
+          tasks:
             promote:
               cachingOptions: {}
               componentRef:
                 name: comp-promote
-              dependentTasks:
-              - evals
               inputs:
                 artifacts:
+                  candidate:
+                    componentInputArtifact: pipelinechannel--verify-candidate-candidate
                   gate_report:
-                    taskOutputArtifact:
-                      outputArtifactKey: gate_report
-                      producerTask: evals
+                    componentInputArtifact: pipelinechannel--eval-gate-gate_report
               taskInfo:
                 name: promote
         inputDefinitions:
+          artifacts:
+            pipelinechannel--eval-gate-gate_report:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            pipelinechannel--verify-candidate-candidate:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
           parameters:
-            pipelinechannel--dataset_s3_key:
+            pipelinechannel--eval-gate-verdict:
               parameterType: STRING
+            pipelinechannel--eval-preflight-evaluate:
+              parameterType: STRING
+      comp-condition-5:
+        dag:
+          tasks:
+            reject-candidate:
+              cachingOptions: {}
+              componentRef:
+                name: comp-reject-candidate
+              inputs:
+                parameters:
+                  verdict:
+                    componentInputParameter: pipelinechannel--eval-gate-verdict
+              taskInfo:
+                name: reject-candidate
+        inputDefinitions:
+          parameters:
+            pipelinechannel--eval-gate-verdict:
+              parameterType: STRING
+            pipelinechannel--eval-preflight-evaluate:
+              parameterType: STRING
+      comp-condition-branches-3:
+        dag:
+          tasks:
+            condition-4:
+              componentRef:
+                name: comp-condition-4
+              inputs:
+                artifacts:
+                  pipelinechannel--eval-gate-gate_report:
+                    componentInputArtifact: pipelinechannel--eval-gate-gate_report
+                  pipelinechannel--verify-candidate-candidate:
+                    componentInputArtifact: pipelinechannel--verify-candidate-candidate
+                parameters:
+                  pipelinechannel--eval-gate-verdict:
+                    componentInputParameter: pipelinechannel--eval-gate-verdict
+                  pipelinechannel--eval-preflight-evaluate:
+                    componentInputParameter: pipelinechannel--eval-preflight-evaluate
+              taskInfo:
+                name: gate-passed
+              triggerPolicy:
+                condition: inputs.parameter_values['pipelinechannel--eval-gate-verdict']
+                  == 'pass'
+            condition-5:
+              componentRef:
+                name: comp-condition-5
+              inputs:
+                parameters:
+                  pipelinechannel--eval-gate-verdict:
+                    componentInputParameter: pipelinechannel--eval-gate-verdict
+                  pipelinechannel--eval-preflight-evaluate:
+                    componentInputParameter: pipelinechannel--eval-preflight-evaluate
+              taskInfo:
+                name: gate-did-not-pass
+              triggerPolicy:
+                condition: '!(inputs.parameter_values[''pipelinechannel--eval-gate-verdict'']
+                  == ''pass'')'
+        inputDefinitions:
+          artifacts:
+            pipelinechannel--eval-gate-gate_report:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            pipelinechannel--verify-candidate-candidate:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+          parameters:
+            pipelinechannel--eval-gate-verdict:
+              parameterType: STRING
+            pipelinechannel--eval-preflight-evaluate:
+              parameterType: STRING
+      comp-eval-collect:
+        executorLabel: exec-eval-collect
+        inputDefinitions:
+          artifacts:
+            endpoints:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            inputs:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+          parameters:
+            leg:
+              parameterType: STRING
+        outputDefinitions:
+          artifacts:
+            responses:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+      comp-eval-collect-2:
+        executorLabel: exec-eval-collect-2
+        inputDefinitions:
+          artifacts:
+            endpoints:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            inputs:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+          parameters:
+            leg:
+              parameterType: STRING
+        outputDefinitions:
+          artifacts:
+            responses:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+      comp-eval-collect-3:
+        executorLabel: exec-eval-collect-3
+        inputDefinitions:
+          artifacts:
+            endpoints:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            inputs:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+          parameters:
+            leg:
+              parameterType: STRING
+        outputDefinitions:
+          artifacts:
+            responses:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
       comp-eval-endpoints-down:
         executorLabel: exec-eval-endpoints-down
         inputDefinitions:
           parameters:
-            dataset_s3_key:
+            phase:
               parameterType: STRING
-      comp-eval-endpoints-up:
-        executorLabel: exec-eval-endpoints-up
-      comp-evals:
-        executorLabel: exec-evals
+      comp-eval-endpoints-down-2:
+        executorLabel: exec-eval-endpoints-down-2
+        inputDefinitions:
+          parameters:
+            phase:
+              parameterType: STRING
+      comp-eval-endpoints-down-3:
+        executorLabel: exec-eval-endpoints-down-3
+        inputDefinitions:
+          parameters:
+            phase:
+              parameterType: STRING
+      comp-eval-endpoints-down-4:
+        executorLabel: exec-eval-endpoints-down-4
+        inputDefinitions:
+          parameters:
+            phase:
+              parameterType: STRING
+      comp-eval-gate:
+        executorLabel: exec-eval-gate
+        inputDefinitions:
+          artifacts:
+            comparison:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
         outputDefinitions:
           artifacts:
             gate_report:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+          parameters:
+            verdict:
+              parameterType: STRING
+      comp-eval-preflight:
+        executorLabel: exec-eval-preflight
+        inputDefinitions:
+          parameters:
+            corpus_manifest_sha256:
+              parameterType: STRING
+            corpus_manifest_uri:
+              parameterType: STRING
+            dataset_s3_key:
+              parameterType: STRING
+            evaluate_reused_dataset:
+              parameterType: BOOLEAN
+        outputDefinitions:
+          artifacts:
+            inputs:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+          parameters:
+            evaluate:
+              parameterType: STRING
+      comp-eval-score:
+        executorLabel: exec-eval-score
+        inputDefinitions:
+          artifacts:
+            base:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            candidate:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            inputs:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            osft:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            osft_rag:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+        outputDefinitions:
+          artifacts:
+            comparison:
               artifactType:
                 schemaTitle: system.Artifact
                 schemaVersion: 0.0.1
@@ -78,16 +538,40 @@ spec:
               componentRef:
                 name: comp-condition-2
               dependentTasks:
+              - eval-preflight
               - osft-train
               inputs:
+                artifacts:
+                  pipelinechannel--eval-preflight-inputs:
+                    taskOutputArtifact:
+                      outputArtifactKey: inputs
+                      producerTask: eval-preflight
                 parameters:
-                  pipelinechannel--dataset_s3_key:
-                    componentInputParameter: pipelinechannel--dataset_s3_key
+                  pipelinechannel--eval-preflight-evaluate:
+                    taskOutputParameter:
+                      outputParameterKey: evaluate
+                      producerTask: eval-preflight
               taskInfo:
                 name: evaluate-and-promote
               triggerPolicy:
-                condition: inputs.parameter_values['pipelinechannel--dataset_s3_key']
-                  == ''
+                condition: inputs.parameter_values['pipelinechannel--eval-preflight-evaluate']
+                  == 'true'
+            eval-preflight:
+              cachingOptions: {}
+              componentRef:
+                name: comp-eval-preflight
+              inputs:
+                parameters:
+                  corpus_manifest_sha256:
+                    componentInputParameter: pipelinechannel--corpus_manifest_sha256
+                  corpus_manifest_uri:
+                    componentInputParameter: pipelinechannel--corpus_manifest_uri
+                  dataset_s3_key:
+                    componentInputParameter: pipelinechannel--dataset_s3_key
+                  evaluate_reused_dataset:
+                    componentInputParameter: pipelinechannel--evaluate_reused_dataset
+              taskInfo:
+                name: eval-preflight
             osft-train:
               cachingOptions: {}
               componentRef:
@@ -108,12 +592,16 @@ spec:
                       producerTask: sdg
                   unfreeze_rank_ratio:
                     componentInputParameter: pipelinechannel--unfreeze_rank_ratio
+                  wait_for_teacher_release:
+                    componentInputParameter: pipelinechannel--wait_for_teacher_release
               taskInfo:
                 name: osft-train
             sdg:
               cachingOptions: {}
               componentRef:
                 name: comp-sdg
+              dependentTasks:
+              - eval-preflight
               inputs:
                 parameters:
                   dataset_s3_key:
@@ -122,16 +610,24 @@ spec:
                 name: sdg
         inputDefinitions:
           parameters:
+            pipelinechannel--corpus_manifest_sha256:
+              parameterType: STRING
+            pipelinechannel--corpus_manifest_uri:
+              parameterType: STRING
             pipelinechannel--dataset_s3_key:
               parameterType: STRING
             pipelinechannel--effective_batch_size:
               parameterType: NUMBER_INTEGER
             pipelinechannel--epochs:
               parameterType: NUMBER_INTEGER
+            pipelinechannel--evaluate_reused_dataset:
+              parameterType: BOOLEAN
             pipelinechannel--learning_rate:
               parameterType: STRING
             pipelinechannel--unfreeze_rank_ratio:
               parameterType: STRING
+            pipelinechannel--wait_for_teacher_release:
+              parameterType: BOOLEAN
       comp-osft-train:
         executorLabel: exec-osft-train
         inputDefinitions:
@@ -154,14 +650,96 @@ spec:
               defaultValue: '0.25'
               isOptional: true
               parameterType: STRING
+            wait_for_teacher_release:
+              parameterType: BOOLEAN
+      comp-predictor-up:
+        executorLabel: exec-predictor-up
+        inputDefinitions:
+          artifacts:
+            candidate:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            inputs:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+          parameters:
+            phase:
+              parameterType: STRING
+        outputDefinitions:
+          artifacts:
+            endpoints:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+      comp-predictor-up-2:
+        executorLabel: exec-predictor-up-2
+        inputDefinitions:
+          artifacts:
+            candidate:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            inputs:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+          parameters:
+            phase:
+              parameterType: STRING
+        outputDefinitions:
+          artifacts:
+            endpoints:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
       comp-promote:
         executorLabel: exec-promote
         inputDefinitions:
           artifacts:
+            candidate:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
             gate_report:
               artifactType:
                 schemaTitle: system.Artifact
                 schemaVersion: 0.0.1
+        outputDefinitions:
+          artifacts:
+            promotion:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+      comp-rag-up:
+        executorLabel: exec-rag-up
+        inputDefinitions:
+          artifacts:
+            candidate:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            inputs:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+            predictor_endpoints:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+        outputDefinitions:
+          artifacts:
+            endpoints:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+      comp-reject-candidate:
+        executorLabel: exec-reject-candidate
+        inputDefinitions:
+          parameters:
+            verdict:
+              parameterType: STRING
       comp-sdg:
         executorLabel: exec-sdg
         inputDefinitions:
@@ -172,51 +750,108 @@ spec:
           parameters:
             training_key:
               parameterType: STRING
+      comp-verify-candidate:
+        executorLabel: exec-verify-candidate
+        inputDefinitions:
+          artifacts:
+            inputs:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+        outputDefinitions:
+          artifacts:
+            candidate:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
     deploymentSpec:
       executors:
+        exec-eval-collect:
+          container:
+            args:
+            - --leg
+            - '{{$.inputs.parameters[''leg'']}}'
+            - --inputs
+            - '{{$.inputs.artifacts[''inputs''].path}}'
+            - --endpoints
+            - '{{$.inputs.artifacts[''endpoints''].path}}'
+            - --output-dir
+            - '{{$.outputs.artifacts[''responses''].path}}'
+            command:
+            - evals-collect
+            env:
+            - name: LM_EVAL_CMD
+              value: lm_eval
+            - name: HF_HOME
+              value: /app/hf-cache
+            image: quay.io/rh-ai-quickstart/noka-evals:0.1.0
+            resources:
+              cpuLimit: 2.0
+              cpuRequest: 0.5
+              memoryLimit: 4.294967296
+              memoryRequest: 1.073741824
+              resourceCpuLimit: '2'
+              resourceCpuRequest: 500m
+              resourceMemoryLimit: 4Gi
+              resourceMemoryRequest: 1Gi
+        exec-eval-collect-2:
+          container:
+            args:
+            - --leg
+            - '{{$.inputs.parameters[''leg'']}}'
+            - --inputs
+            - '{{$.inputs.artifacts[''inputs''].path}}'
+            - --endpoints
+            - '{{$.inputs.artifacts[''endpoints''].path}}'
+            - --output-dir
+            - '{{$.outputs.artifacts[''responses''].path}}'
+            command:
+            - evals-collect
+            env:
+            - name: LM_EVAL_CMD
+              value: lm_eval
+            - name: HF_HOME
+              value: /app/hf-cache
+            image: quay.io/rh-ai-quickstart/noka-evals:0.1.0
+            resources:
+              cpuLimit: 2.0
+              cpuRequest: 0.5
+              memoryLimit: 4.294967296
+              memoryRequest: 1.073741824
+              resourceCpuLimit: '2'
+              resourceCpuRequest: 500m
+              resourceMemoryLimit: 4Gi
+              resourceMemoryRequest: 1Gi
+        exec-eval-collect-3:
+          container:
+            args:
+            - --leg
+            - '{{$.inputs.parameters[''leg'']}}'
+            - --inputs
+            - '{{$.inputs.artifacts[''inputs''].path}}'
+            - --endpoints
+            - '{{$.inputs.artifacts[''endpoints''].path}}'
+            - --output-dir
+            - '{{$.outputs.artifacts[''responses''].path}}'
+            command:
+            - evals-collect
+            image: quay.io/rh-ai-quickstart/noka-evals:0.1.0
+            resources:
+              cpuLimit: 2.0
+              cpuRequest: 0.5
+              memoryLimit: 4.294967296
+              memoryRequest: 1.073741824
+              resourceCpuLimit: '2'
+              resourceCpuRequest: 500m
+              resourceMemoryLimit: 4Gi
+              resourceMemoryRequest: 1Gi
         exec-eval-endpoints-down:
           container:
             args:
+            - --phase
+            - '{{$.inputs.parameters[''phase'']}}'
             - --run-id
             - $(NOKA_PIPELINE_RUN_ID)
-            - --cleanup-trainer
-            - --development-dataset
-            - '{{$.inputs.parameters[''dataset_s3_key'']}}'
-            command:
-            - python
-            - -m
-            - bootstrap
-            - eval-endpoints
-            - down
-            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
-        exec-eval-endpoints-up:
-          container:
-            args:
-            - --run-id
-            - $(NOKA_PIPELINE_RUN_ID)
-            - --base-model
-            - openai/gpt-oss-20b
-            - --checkpoint-s3-uri
-            - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-$(NOKA_PIPELINE_RUN_ID)
-            - --bucket
-            - noka-artifacts
-            - --bootstrap-image
-            - quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
-            - --vllm-image
-            - vllm/vllm-openai:v0.34.0
-            - --kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE
-            - --bff-image
-            - quay.io/rh-ai-quickstart/noka-bff:0.1.0
-            - --vector-store-name
-            - noc-corpus
-            - --vllm-args-json
-            - '["--tool-call-parser", "openai", "--enable-auto-tool-choice", "--max-model-len",
-              "8192"]'
-            - --resources-json
-            - '{"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu": "4",
-              "memory": "12Gi"}}'
-            - --tolerations-json
-            - '[]'
             - --wait-seconds
             - '1800.0'
             command:
@@ -224,66 +859,70 @@ spec:
             - -m
             - bootstrap
             - eval-endpoints
-            - up
+            - down
             image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
-        exec-evals:
+        exec-eval-endpoints-down-2:
           container:
-            command:
-            - /bin/sh
-            - -c
-            - 'set -e
-
-              cd /app
-
-              echo "== lm-eval (telecom MCQ, tuned checkpoint) =="
-
-              BASE_URL="$MODEL_URL" MODEL_NAME="$MODEL_NAME"   OUTPUT_DIR=eval-results/lm-eval-tuned
-              ./run_lm_eval.sh
-
-              echo "== RAGAS (RAG quality, tuned checkpoint) =="
-
-              evals-ragas   --bff-url "$1"   --questions /app/fixtures/noc_questions.jsonl   --output
-              eval-results/ragas.json
-
-              echo "== Log gating metrics to MLflow =="
-
-              evals-mlflow-log   --lm-eval eval-results/lm-eval-tuned/results.json   --ragas
-              eval-results/ragas.json   --experiment "$MLFLOW_EXPERIMENT"   --run-name
-              "evals-$2"
-
-              echo "== Promotion gate (tuned checkpoint) =="
-
-              evals-gate   --experiment "$MLFLOW_EXPERIMENT"   --run-name "evals-$2"   --output
-              "$3"
-
-              '
-            - --
-            - http://noka-eval-bff-$(NOKA_PIPELINE_RUN_ID):8000
+            args:
+            - --phase
+            - '{{$.inputs.parameters[''phase'']}}'
+            - --run-id
             - $(NOKA_PIPELINE_RUN_ID)
+            - --wait-seconds
+            - '1800.0'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - eval-endpoints
+            - down
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-eval-endpoints-down-3:
+          container:
+            args:
+            - --phase
+            - '{{$.inputs.parameters[''phase'']}}'
+            - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --wait-seconds
+            - '1800.0'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - eval-endpoints
+            - down
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-eval-endpoints-down-4:
+          container:
+            args:
+            - --phase
+            - '{{$.inputs.parameters[''phase'']}}'
+            - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --wait-seconds
+            - '1800.0'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - eval-endpoints
+            - down
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-eval-gate:
+          container:
+            args:
+            - --comparison-dir
+            - '{{$.inputs.artifacts[''comparison''].path}}'
+            - --output
             - '{{$.outputs.artifacts[''gate_report''].path}}'
+            - --verdict-output
+            - '{{$.outputs.parameters[''verdict''].output_file}}'
+            command:
+            - python
+            - -m
+            - evals.gate_publish
             env:
-            - name: MODEL_URL
-              value: http://noka-tuned-llm
-            - name: MODEL_NAME
-              value: openai/gpt-oss-20b
-            - name: EVAL_MODEL_API_URL
-              value: http://noka-tuned-llm/v1
-            - name: EVAL_MODEL_NAME
-              value: openai/gpt-oss-20b
-            - name: EVAL_EMBEDDING_API_URL
-              value: http://ogx-ai:8321/v1
-            - name: EVAL_EMBEDDING_MODEL
-              value: sentence-transformers/farbodtavakkoli/OTel-Embedding-109M
-            - name: LM_EVAL_CMD
-              value: lm_eval
-            - name: HF_HOME
-              value: /app/hf-cache
-            - name: EVAL_JUDGE_REQUIRED
-              value: 'false'
-            - name: EVAL_JUDGE_CORRECTNESS_THRESHOLD
-              value: '0.75'
-            - name: EVAL_JUDGE_REFUSAL_THRESHOLD
-              value: '0.9'
             - name: MLFLOW_TRACKING_URI
               value: https://mlflow.redhat-ods-applications.svc:8443
             - name: MLFLOW_WORKSPACE
@@ -293,6 +932,114 @@ spec:
             - name: MLFLOW_CA_FILE
               value: /etc/mlflow-ca/service-ca.crt
             image: quay.io/rh-ai-quickstart/noka-evals:0.1.0
+            resources:
+              cpuLimit: 2.0
+              cpuRequest: 0.5
+              memoryLimit: 4.294967296
+              memoryRequest: 1.073741824
+              resourceCpuLimit: '2'
+              resourceCpuRequest: 500m
+              resourceMemoryLimit: 4Gi
+              resourceMemoryRequest: 1Gi
+        exec-eval-preflight:
+          container:
+            args:
+            - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --base-model
+            - openai/gpt-oss-20b
+            - --base-revision
+            - ''
+            - --dataset-s3-key
+            - '{{$.inputs.parameters[''dataset_s3_key'']}}'
+            - --evaluate-reused-dataset
+            - '{{$.inputs.parameters[''evaluate_reused_dataset'']}}'
+            - --corpus-manifest-uri
+            - '{{$.inputs.parameters[''corpus_manifest_uri'']}}'
+            - --corpus-manifest-sha256
+            - '{{$.inputs.parameters[''corpus_manifest_sha256'']}}'
+            - --serving-resources-json
+            - '{"base": {"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu":
+              "4", "memory": "12Gi"}}, "candidate": {"limits": {"cpu": "8", "memory":
+              "24Gi"}, "requests": {"cpu": "4", "memory": "12Gi"}}}'
+            - --rag-profile-json
+            - '{"ogx_image": "", "database_image": "", "database_secret": "pgvector",
+              "guardrails_url": "", "guardrails_config_id": "noka", "embedding_model":
+              "sentence-transformers/farbodtavakkoli/OTel-Embedding-109M", "embedding_dimension":
+              768, "bff_resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
+              "limits": {"cpu": "1", "memory": "512Mi"}}, "ogx_resources": {"requests":
+              {"cpu": "500m", "memory": "2Gi"}, "limits": {"cpu": "2", "memory": "6Gi"}},
+              "database_resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
+              "limits": {"cpu": "1", "memory": "2Gi"}}, "ogx_storage": "", "database_storage":
+              "", "retrieval_probe_query": "", "bff_max_output_tokens": 16384, "bff_model_timeout_seconds":
+              "900"}'
+            - --output
+            - '{{$.outputs.artifacts[''inputs''].path}}'
+            - --evaluate-output
+            - '{{$.outputs.parameters[''evaluate''].output_file}}'
+            command:
+            - python
+            - -m
+            - evals.pipeline_inputs
+            env:
+            - name: EVAL_IMAGE_DIGESTS_JSON
+              value: '{"bootstrap": "quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0",
+                "evals": "quay.io/rh-ai-quickstart/noka-evals:0.1.0", "bff": "quay.io/rh-ai-quickstart/noka-bff:0.1.0",
+                "trainer": "quay.io/rh-ai-quickstart/noka-osft-trainer:0.1.0", "vllm":
+                "vllm/vllm-openai:v0.34.0", "ogx_image": "", "database_image": ""}'
+            - name: EVAL_MCQ_REVISION
+            - name: EVAL_JUDGE_URL
+            - name: EVAL_JUDGE_MODEL
+            - name: EVAL_JUDGE_REVISION
+            - name: EVAL_EMBEDDING_API_URL
+            - name: EVAL_EMBEDDING_MODEL
+              value: sentence-transformers/farbodtavakkoli/OTel-Embedding-109M
+            - name: EVAL_EMBEDDING_REVISION
+            image: quay.io/rh-ai-quickstart/noka-evals:0.1.0
+            resources:
+              cpuLimit: 2.0
+              cpuRequest: 0.5
+              memoryLimit: 4.294967296
+              memoryRequest: 1.073741824
+              resourceCpuLimit: '2'
+              resourceCpuRequest: 500m
+              resourceMemoryLimit: 4Gi
+              resourceMemoryRequest: 1Gi
+        exec-eval-score:
+          container:
+            args:
+            - --inputs
+            - '{{$.inputs.artifacts[''inputs''].path}}'
+            - --candidate
+            - '{{$.inputs.artifacts[''candidate''].path}}'
+            - --base
+            - '{{$.inputs.artifacts[''base''].path}}'
+            - --osft
+            - '{{$.inputs.artifacts[''osft''].path}}'
+            - --osft-rag
+            - '{{$.inputs.artifacts[''osft_rag''].path}}'
+            - --output-dir
+            - '{{$.outputs.artifacts[''comparison''].path}}'
+            command:
+            - evals-score
+            env:
+            - name: EVAL_JUDGE_URL
+            - name: EVAL_JUDGE_MODEL
+            - name: EVAL_JUDGE_REVISION
+            - name: EVAL_EMBEDDING_API_URL
+            - name: EVAL_EMBEDDING_MODEL
+              value: sentence-transformers/farbodtavakkoli/OTel-Embedding-109M
+            - name: EVAL_EMBEDDING_REVISION
+            image: quay.io/rh-ai-quickstart/noka-evals:0.1.0
+            resources:
+              cpuLimit: 2.0
+              cpuRequest: 0.5
+              memoryLimit: 4.294967296
+              memoryRequest: 1.073741824
+              resourceCpuLimit: '2'
+              resourceCpuRequest: 500m
+              resourceMemoryLimit: 4Gi
+              resourceMemoryRequest: 1Gi
         exec-osft-train:
           container:
             args:
@@ -302,6 +1049,14 @@ spec:
             - quay.io/rh-ai-quickstart/noka-osft-trainer:0.1.0
             - --base-model
             - openai/gpt-oss-20b
+            - --base-revision
+            - ''
+            - --resume-from-checkpoint
+            - ''
+            - --wait-for-teacher-release
+            - '{{$.inputs.parameters[''wait_for_teacher_release'']}}'
+            - --timeout-seconds
+            - '43200'
             - --bucket
             - noka-artifacts
             - --train-data-s3-key
@@ -325,19 +1080,151 @@ spec:
             - bootstrap
             - launch-trainjob
             image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-predictor-up:
+          container:
+            args:
+            - --phase
+            - '{{$.inputs.parameters[''phase'']}}'
+            - --inputs
+            - '{{$.inputs.artifacts[''inputs''].path}}'
+            - --candidate
+            - '{{$.inputs.artifacts[''candidate''].path}}'
+            - --output
+            - '{{$.outputs.artifacts[''endpoints''].path}}'
+            - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --bootstrap-image
+            - quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+            - --vllm-image
+            - vllm/vllm-openai:v0.34.0
+            - --bff-image
+            - quay.io/rh-ai-quickstart/noka-bff:0.1.0
+            - --bucket
+            - noka-artifacts
+            - --kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE
+            - --vllm-args-json
+            - '["--tool-call-parser", "openai", "--enable-auto-tool-choice", "--max-model-len",
+              "8192"]'
+            - --resources-json
+            - '{"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu": "4",
+              "memory": "12Gi"}}'
+            - --candidate-resources-json
+            - '{"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu": "4",
+              "memory": "12Gi"}}'
+            - --tolerations-json
+            - '[]'
+            - --node-selector-json
+            - '{}'
+            - --rag-profile-json
+            - '{"ogx_image": "", "database_image": "", "database_secret": "pgvector",
+              "guardrails_url": "", "guardrails_config_id": "noka", "embedding_model":
+              "sentence-transformers/farbodtavakkoli/OTel-Embedding-109M", "embedding_dimension":
+              768, "bff_resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
+              "limits": {"cpu": "1", "memory": "512Mi"}}, "ogx_resources": {"requests":
+              {"cpu": "500m", "memory": "2Gi"}, "limits": {"cpu": "2", "memory": "6Gi"}},
+              "database_resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
+              "limits": {"cpu": "1", "memory": "2Gi"}}, "ogx_storage": "", "database_storage":
+              "", "retrieval_probe_query": "", "bff_max_output_tokens": 16384, "bff_model_timeout_seconds":
+              "900"}'
+            - --vector-store-name
+            - noc-corpus
+            - --wait-seconds
+            - '1800.0'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - eval-endpoints
+            - up
+            env:
+            - name: S4_ENDPOINT
+              value: http://s4:7480
+            - name: S4_SECURE
+              value: 'false'
+            - name: S4_BUCKET
+              value: noka-artifacts
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-predictor-up-2:
+          container:
+            args:
+            - --phase
+            - '{{$.inputs.parameters[''phase'']}}'
+            - --inputs
+            - '{{$.inputs.artifacts[''inputs''].path}}'
+            - --candidate
+            - '{{$.inputs.artifacts[''candidate''].path}}'
+            - --output
+            - '{{$.outputs.artifacts[''endpoints''].path}}'
+            - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --bootstrap-image
+            - quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+            - --vllm-image
+            - vllm/vllm-openai:v0.34.0
+            - --bff-image
+            - quay.io/rh-ai-quickstart/noka-bff:0.1.0
+            - --bucket
+            - noka-artifacts
+            - --kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE
+            - --vllm-args-json
+            - '["--tool-call-parser", "openai", "--enable-auto-tool-choice", "--max-model-len",
+              "8192"]'
+            - --resources-json
+            - '{"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu": "4",
+              "memory": "12Gi"}}'
+            - --candidate-resources-json
+            - '{"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu": "4",
+              "memory": "12Gi"}}'
+            - --tolerations-json
+            - '[]'
+            - --node-selector-json
+            - '{}'
+            - --rag-profile-json
+            - '{"ogx_image": "", "database_image": "", "database_secret": "pgvector",
+              "guardrails_url": "", "guardrails_config_id": "noka", "embedding_model":
+              "sentence-transformers/farbodtavakkoli/OTel-Embedding-109M", "embedding_dimension":
+              768, "bff_resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
+              "limits": {"cpu": "1", "memory": "512Mi"}}, "ogx_resources": {"requests":
+              {"cpu": "500m", "memory": "2Gi"}, "limits": {"cpu": "2", "memory": "6Gi"}},
+              "database_resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
+              "limits": {"cpu": "1", "memory": "2Gi"}}, "ogx_storage": "", "database_storage":
+              "", "retrieval_probe_query": "", "bff_max_output_tokens": 16384, "bff_model_timeout_seconds":
+              "900"}'
+            - --vector-store-name
+            - noc-corpus
+            - --wait-seconds
+            - '1800.0'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - eval-endpoints
+            - up
+            env:
+            - name: S4_ENDPOINT
+              value: http://s4:7480
+            - name: S4_SECURE
+              value: 'false'
+            - name: S4_BUCKET
+              value: noka-artifacts
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
         exec-promote:
           container:
             args:
+            - --require-comparison
+            - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
             - --checkpoint-s3-uri
             - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-$(NOKA_PIPELINE_RUN_ID)
+            - --candidate
+            - '{{$.inputs.artifacts[''candidate''].path}}'
             - --gate-report
             - '{{$.inputs.artifacts[''gate_report''].path}}'
             - --base-model
             - openai/gpt-oss-20b
-            - --checkpoint-name
-            - pipeline-$(NOKA_PIPELINE_RUN_ID)
-            - --training-data
-            - s3://noka-artifacts/sdg/sdg_output.jsonl
+            - --promotion-output
+            - '{{$.outputs.artifacts[''promotion''].path}}'
+            - --registry-required
             command:
             - python
             - -m
@@ -359,6 +1246,82 @@ spec:
             - name: MLFLOW_CA_FILE
               value: /etc/mlflow-ca/service-ca.crt
             image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-rag-up:
+          container:
+            args:
+            - --phase
+            - rag
+            - --inputs
+            - '{{$.inputs.artifacts[''inputs''].path}}'
+            - --candidate
+            - '{{$.inputs.artifacts[''candidate''].path}}'
+            - --predictor-endpoints
+            - '{{$.inputs.artifacts[''predictor_endpoints''].path}}'
+            - --output
+            - '{{$.outputs.artifacts[''endpoints''].path}}'
+            - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --bootstrap-image
+            - quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+            - --vllm-image
+            - vllm/vllm-openai:v0.34.0
+            - --bff-image
+            - quay.io/rh-ai-quickstart/noka-bff:0.1.0
+            - --bucket
+            - noka-artifacts
+            - --kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE
+            - --vllm-args-json
+            - '["--tool-call-parser", "openai", "--enable-auto-tool-choice", "--max-model-len",
+              "8192"]'
+            - --resources-json
+            - '{"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu": "4",
+              "memory": "12Gi"}}'
+            - --candidate-resources-json
+            - '{"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu": "4",
+              "memory": "12Gi"}}'
+            - --tolerations-json
+            - '[]'
+            - --node-selector-json
+            - '{}'
+            - --rag-profile-json
+            - '{"ogx_image": "", "database_image": "", "database_secret": "pgvector",
+              "guardrails_url": "", "guardrails_config_id": "noka", "embedding_model":
+              "sentence-transformers/farbodtavakkoli/OTel-Embedding-109M", "embedding_dimension":
+              768, "bff_resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
+              "limits": {"cpu": "1", "memory": "512Mi"}}, "ogx_resources": {"requests":
+              {"cpu": "500m", "memory": "2Gi"}, "limits": {"cpu": "2", "memory": "6Gi"}},
+              "database_resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
+              "limits": {"cpu": "1", "memory": "2Gi"}}, "ogx_storage": "", "database_storage":
+              "", "retrieval_probe_query": "", "bff_max_output_tokens": 16384, "bff_model_timeout_seconds":
+              "900"}'
+            - --vector-store-name
+            - noc-corpus
+            - --wait-seconds
+            - '1800.0'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - eval-endpoints
+            - up
+            env:
+            - name: S4_ENDPOINT
+              value: http://s4:7480
+            - name: S4_SECURE
+              value: 'false'
+            - name: S4_BUCKET
+              value: noka-artifacts
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-reject-candidate:
+          container:
+            args:
+            - '{{$.inputs.parameters[''verdict'']}}'
+            command:
+            - /bin/sh
+            - -c
+            - 'echo "Comparison verdict: $1" >&2; exit 1'
+            - --
+            image: quay.io/rh-ai-quickstart/noka-evals:0.1.0
         exec-sdg:
           container:
             args:
@@ -367,7 +1330,7 @@ spec:
             - --output-key-path
             - '{{$.outputs.parameters[''training_key''].output_file}}'
             - --generated-key
-            - sdg/sdg_output.jsonl
+            - sdg/sdg_output-$(NOKA_PIPELINE_RUN_ID).jsonl
             command:
             - python
             - -m
@@ -387,9 +1350,34 @@ spec:
             - name: S4_BUCKET
               value: noka-artifacts
             image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-verify-candidate:
+          container:
+            args:
+            - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --uri
+            - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-$(NOKA_PIPELINE_RUN_ID)
+            - --inputs
+            - '{{$.inputs.artifacts[''inputs''].path}}'
+            - --output
+            - '{{$.outputs.artifacts[''candidate''].path}}'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - eval-checkpoint
+            - candidate
+            env:
+            - name: S4_ENDPOINT
+              value: http://s4:7480
+            - name: S4_SECURE
+              value: 'false'
+            - name: S4_BUCKET
+              value: noka-artifacts
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
     pipelineInfo:
-      description: SDG -> OSFT TrainJob -> per-run eval endpoints -> evals + promotion
-        gate -> MLflow registry promotion
+      description: SDG -> OSFT -> sequential base and candidate evaluation -> checkpoint
+        admission
       displayName: NOKA fine-tuning chain
       name: noka-fine-tuning
     root:
@@ -403,8 +1391,9 @@ spec:
             - exit-handler-1
             inputs:
               parameters:
-                dataset_s3_key:
-                  componentInputParameter: dataset_s3_key
+                phase:
+                  runtimeValue:
+                    constant: all
             taskInfo:
               name: eval-endpoints-down
             triggerPolicy:
@@ -414,20 +1403,36 @@ spec:
               name: comp-exit-handler-1
             inputs:
               parameters:
+                pipelinechannel--corpus_manifest_sha256:
+                  componentInputParameter: corpus_manifest_sha256
+                pipelinechannel--corpus_manifest_uri:
+                  componentInputParameter: corpus_manifest_uri
                 pipelinechannel--dataset_s3_key:
                   componentInputParameter: dataset_s3_key
                 pipelinechannel--effective_batch_size:
                   componentInputParameter: effective_batch_size
                 pipelinechannel--epochs:
                   componentInputParameter: epochs
+                pipelinechannel--evaluate_reused_dataset:
+                  componentInputParameter: evaluate_reused_dataset
                 pipelinechannel--learning_rate:
                   componentInputParameter: learning_rate
                 pipelinechannel--unfreeze_rank_ratio:
                   componentInputParameter: unfreeze_rank_ratio
+                pipelinechannel--wait_for_teacher_release:
+                  componentInputParameter: wait_for_teacher_release
             taskInfo:
               name: exit-handler-1
       inputDefinitions:
         parameters:
+          corpus_manifest_sha256:
+            defaultValue: ''
+            isOptional: true
+            parameterType: STRING
+          corpus_manifest_uri:
+            defaultValue: ''
+            isOptional: true
+            parameterType: STRING
           dataset_s3_key:
             defaultValue: ''
             isOptional: true
@@ -440,6 +1445,10 @@ spec:
             defaultValue: 3.0
             isOptional: true
             parameterType: NUMBER_INTEGER
+          evaluate_reused_dataset:
+            defaultValue: false
+            isOptional: true
+            parameterType: BOOLEAN
           learning_rate:
             defaultValue: '1.0e-4'
             isOptional: true
@@ -448,6 +1457,10 @@ spec:
             defaultValue: '0.25'
             isOptional: true
             parameterType: STRING
+          wait_for_teacher_release:
+            defaultValue: false
+            isOptional: true
+            parameterType: BOOLEAN
     schemaVersion: 2.1.0
     sdkVersion: kfp-2.18.3
   platformSpec:
@@ -455,18 +1468,49 @@ spec:
       kubernetes:
         deploymentSpec:
           executors:
-            exec-eval-endpoints-down:
+            exec-eval-collect:
+              activeDeadlineSeconds: '14400'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-            exec-eval-endpoints-up:
+            exec-eval-collect-2:
+              activeDeadlineSeconds: '14400'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+            exec-eval-collect-3:
+              activeDeadlineSeconds: '14400'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+            exec-eval-endpoints-down:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-            exec-evals:
+            exec-eval-endpoints-down-2:
+              activeDeadlineSeconds: '7200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+            exec-eval-endpoints-down-3:
+              activeDeadlineSeconds: '7200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+            exec-eval-endpoints-down-4:
+              activeDeadlineSeconds: '7200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+            exec-eval-gate:
               activeDeadlineSeconds: '14400'
               configMapAsVolume:
               - configMapName: noka-pipeline-service-ca
@@ -479,12 +1523,58 @@ spec:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+            exec-eval-preflight:
+              activeDeadlineSeconds: '7200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+            exec-eval-score:
+              activeDeadlineSeconds: '14400'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
             exec-osft-train:
               activeDeadlineSeconds: '43200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+            exec-predictor-up:
+              activeDeadlineSeconds: '7200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+              secretAsEnv:
+              - keyToEnv:
+                - envVar: S4_ACCESS_KEY
+                  secretKey: AWS_ACCESS_KEY_ID
+                - envVar: S4_SECRET_KEY
+                  secretKey: AWS_SECRET_ACCESS_KEY
+                optional: false
+                secretName: s4-credentials
+                secretNameParameter:
+                  runtimeValue:
+                    constant: s4-credentials
+            exec-predictor-up-2:
+              activeDeadlineSeconds: '7200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+              secretAsEnv:
+              - keyToEnv:
+                - envVar: S4_ACCESS_KEY
+                  secretKey: AWS_ACCESS_KEY_ID
+                - envVar: S4_SECRET_KEY
+                  secretKey: AWS_SECRET_ACCESS_KEY
+                optional: false
+                secretName: s4-credentials
+                secretNameParameter:
+                  runtimeValue:
+                    constant: s4-credentials
             exec-promote:
               activeDeadlineSeconds: '1800'
               configMapAsVolume:
@@ -509,8 +1599,51 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
+            exec-rag-up:
+              activeDeadlineSeconds: '7200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+              secretAsEnv:
+              - keyToEnv:
+                - envVar: S4_ACCESS_KEY
+                  secretKey: AWS_ACCESS_KEY_ID
+                - envVar: S4_SECRET_KEY
+                  secretKey: AWS_SECRET_ACCESS_KEY
+                optional: false
+                secretName: s4-credentials
+                secretNameParameter:
+                  runtimeValue:
+                    constant: s4-credentials
+            exec-reject-candidate:
+              activeDeadlineSeconds: '14400'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
             exec-sdg:
               activeDeadlineSeconds: '14400'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+              secretAsEnv:
+              - keyToEnv:
+                - envVar: S4_ACCESS_KEY
+                  secretKey: AWS_ACCESS_KEY_ID
+                - envVar: S4_SECRET_KEY
+                  secretKey: AWS_SECRET_ACCESS_KEY
+                optional: false
+                secretName: s4-credentials
+                secretNameParameter:
+                  runtimeValue:
+                    constant: s4-credentials
+            exec-verify-candidate:
+              activeDeadlineSeconds: '7200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
               secretAsEnv:
               - keyToEnv:
