@@ -94,8 +94,9 @@ def test_configured_repetition_penalty_reaches_serving_and_evaluation(tmp_path):
     serving = config.values["llm-service"]["models"]["gpt-oss-20b"]["args"]
     evaluation = config_from_values(config.values).vllm_args
     for args in (serving, evaluation):
+        assert args.count("--override-generation-config") == 1
         override = args[args.index("--override-generation-config") + 1]
-        assert json.loads(override) == {"repetition_penalty": 1.1}
+        assert json.loads(override) == {"temperature": 0, "repetition_penalty": 1.1}
         template = args[args.index("--default-chat-template-kwargs") + 1]
         assert json.loads(template) == {"enable_thinking": False}
 
