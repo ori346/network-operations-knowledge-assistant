@@ -3,6 +3,11 @@
 # Layered on chart/values.yaml:  -f chart/values-gpu.yaml
 serving:
   device: gpu
+  # The promoted checkpoint is BF16 (~42Gi) and only fits a 48GB L40S —
+  # keep serving pinned there regardless of GPU_PROFILE (the trainer
+  # stays unpinned so OSFT can shard across mixed g5/g6e pools).
+  promotedNodeSelector:
+    nvidia.com/gpu.product: NVIDIA-L40S
 
 llm-service:
   device: gpu
@@ -22,6 +27,11 @@ llm-service:
         - key: g6e-gpu
           effect: NoSchedule
           operator: Exists
+      # Serving and the compiled pipeline's eval predictors (base MXFP4
+      # and the BF16 candidate) inherit this selector; the candidate only
+      # fits an L40S, so pin it here instead of relying on GPU_PROFILE.
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-L40S
       # Helm replaces arg lists wholesale — the base CPU args are restated
       # plus the GPU ones.
       args:
@@ -73,6 +83,9 @@ osft:
       memory: 56Gi
   tolerations:
     - key: nvidia.com/gpu
+      effect: NoSchedule
+      operator: Exists
+    - key: g5-gpu
       effect: NoSchedule
       operator: Exists
     - key: g6e-gpu
