@@ -29,26 +29,38 @@ export function uniqueCitations(citations: Citation[]): Citation[] {
  * Rewrite inline `[n]` anchors in an assistant message so each anchor
  * points at the number of the first citation card for that file.
  *
- * Anchor `n` refers to the n-th distinct file in the citation list (the BFF
- * sorts citations into anchor order); its replacement is the 1-based index
- * of that file's first card. Anchors that do not line up with a known file
- * (e.g. plain bracketed text, or a cited file without annotations) are
- * left untouched.
+ * When the BFF transmits the anchor it stamped per citation (the
+ * `anchor` field), each anchor `n` binds to the first card of the file
+ * with that anchor; an anchor no card claims — a marker-stamped file
+ * whose annotation never arrived — is left untouched rather than shifted
+ * onto the next card. Legacy citations without `anchor` fall back to
+ * file order: anchor `n` refers to the n-th distinct file in the citation
+ * list (the BFF sorts citations into anchor order).
  */
 export function reindexCitationAnchors(content: string, citations: Citation[]): string {
   const unique = uniqueCitations(citations)
   if (unique.length === 0) return content
 
   const firstCardByFile = new Map<string, number>()
+  const firstCardByAnchor = new Map<number, number>()
   unique.forEach((citation, index) => {
     if (!firstCardByFile.has(citation.file_id)) {
       firstCardByFile.set(citation.file_id, index + 1)
     }
+    if (citation.anchor != null && !firstCardByAnchor.has(citation.anchor)) {
+      firstCardByAnchor.set(citation.anchor, index + 1)
+    }
   })
 
+  // Old citations carry no anchor: derive order from the unique list.
   const fileOrder = [...firstCardByFile.keys()]
+  const useAnchors = firstCardByAnchor.size > 0
   return content.replace(ANCHOR_PATTERN, (anchor, digits: string) => {
     const fileIndex = Number(digits)
+    if (useAnchors) {
+      const card = firstCardByAnchor.get(fileIndex)
+      return card === undefined ? anchor : `[${card}]`
+    }
     if (fileIndex < 1 || fileIndex > fileOrder.length) return anchor
     return `[${firstCardByFile.get(fileOrder[fileIndex - 1])}]`
   })

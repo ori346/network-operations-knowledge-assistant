@@ -249,14 +249,16 @@ def test_chat_persists_citations_on_the_assistant_message(client):
     assert fetched.status_code == 200
     messages = fetched.json()["messages"]
     assert [message["role"] for message in messages] == ["user", "assistant"]
-    # Same citation shape as the live citations event, score included
-    # (None here: the SSE fixture has no file_search_call results).
+    # Same citation shape as the live citations event, score and anchor
+    # included (None here: the SSE fixture has no file_search_call results
+    # and no marker-stamped anchors).
     assert messages[1]["citations"] == [
         {
             "file_id": "file-1",
             "filename": None,
             "quote": "flap dampening thresholds",
             "score": None,
+            "anchor": None,
         }
     ]
 

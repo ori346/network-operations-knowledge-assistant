@@ -47,12 +47,13 @@ COMPLETED_RESPONSE = {
 def test_extract_citations_dedupes_and_ignores_other_annotation_types():
     citations = extract_citations(COMPLETED_RESPONSE)
     assert citations == [
-        {"file_id": "file-1", "filename": None, "quote": "quote A", "score": None},
+        {"file_id": "file-1", "filename": None, "quote": "quote A", "score": None, "anchor": None},
         {
             "file_id": "file-2",
             "filename": "bgp-flap-runbook.md",
             "quote": None,
             "score": None,
+            "anchor": None,
         },
     ]
 
@@ -100,6 +101,7 @@ def test_extract_citations_merges_scores_and_quotes_from_file_search_results():
             "filename": "ran/gnb.md",
             "quote": "cell outage recovery procedure",
             "score": 0.87,
+            "anchor": None,
         }
     ]
 
@@ -204,6 +206,7 @@ def test_extract_citations_orders_by_marker_ids_when_they_match():
     citations = extract_citations(response, marker_ids=["file-3", "file-1"])
 
     assert [citation["file_id"] for citation in citations] == ["file-3", "file-1", "file-2"]
+    assert [citation["anchor"] for citation in citations] == [1, 2, None]
 
 
 def test_normalize_chunks_strips_chunk_suffix_from_document_name():
@@ -268,3 +271,82 @@ def test_citation_schema_carries_relevance_score():
 
     assert citation.score == 0.87
     assert Citation.model_validate(citation.model_dump()).score == 0.87
+
+
+def test_extract_citations_stamp_anchors_and_skip_unannotated_marker_files():
+    # Regression (APPENG-7268): file-a got anchor [1] in the answer text but
+    # has no file_citation annotation; file-b is anchor [2] and annotated.
+    # The surviving citation must carry its true anchor (2) — not inherit
+    # position 1 — so the UI leaves [1] unbound instead of shifting it onto
+    # file-b's card.
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [
+                            {"type": "file_citation", "file_citation": {"file_id": "file-b"}}
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+    citations = extract_citations(response, marker_ids=["file-a", "file-b"])
+
+    assert [citation["file_id"] for citation in citations] == ["file-b"]
+    assert citations[0]["anchor"] == 2
+
+
+def test_extract_citations_marks_unmatched_annotations_anchorless():
+    # Annotations that never got a marker keep anchor None while matched
+    # ones are numbered 1-based in marker order.
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [
+                            {"type": "file_citation", "file_citation": {"file_id": "file-orphan"}},
+                            {"type": "file_citation", "file_citation": {"file_id": "file-1"}},
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+    citations = extract_citations(response, marker_ids=["file-1"])
+
+    assert [(citation["file_id"], citation["anchor"]) for citation in citations] == [
+        ("file-1", 1),
+        ("file-orphan", None),
+    ]
+
+
+def test_safe_citation_preserves_stamped_anchor():
+    from noka_bff.services.chat_service import _safe_citation
+
+    kept = _safe_citation(
+        {"file_id": "file-b", "filename": "b.md", "quote": "q", "score": 0.5, "anchor": 2}
+    )
+    assert kept["anchor"] == 2
+
+    # Missing or invalid anchors degrade to None instead of blocking the
+    # answer.
+    assert _safe_citation({"file_id": "file-b", "quote": "q"})["anchor"] is None
+    assert _safe_citation({"file_id": "file-b", "quote": "q", "anchor": "2"})["anchor"] is None
+    assert _safe_citation({"file_id": "file-b", "quote": "q", "anchor": 0})["anchor"] is None
+
+
+def test_citation_schema_defaults_anchor_to_none():
+    from noka_bff.schemas.chat import Citation
+
+    citation = Citation(file_id="file-1", quote="quote A")
+
+    assert citation.anchor is None

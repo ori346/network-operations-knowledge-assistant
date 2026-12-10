@@ -13,6 +13,8 @@ class Citation(BaseModel):
     filename: str | None = None
     quote: str | None = None
     score: float | None = None
+    # Inline [n] anchor the BFF stamped for this file, when known.
+    anchor: int | None = None
 
 
 class RetrieveRequest(BaseModel):
