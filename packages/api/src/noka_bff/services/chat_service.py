@@ -369,7 +369,13 @@ def _safe_citation(citation: dict) -> dict:
     score = citation.get("score")
     if type(score) not in (int, float) or not 0 <= score <= 1:
         score = None
-    return {"file_id": file_id, **text_fields, "score": score}
+    # Keep the [n] anchor the BFF stamped (when present): the UI needs it
+    # to leave unannotated anchors unbound instead of shifting them onto
+    # the next citation card.
+    anchor = citation.get("anchor")
+    if type(anchor) is not int or anchor < 1:
+        anchor = None
+    return {"file_id": file_id, **text_fields, "score": score, "anchor": anchor}
 
 
 def _utf8_size(value: str) -> int:

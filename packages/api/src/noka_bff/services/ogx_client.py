@@ -431,9 +431,13 @@ def extract_citations(response: dict, marker_ids: list[str] | None = None) -> li
     keyed by the same per-chunk file_id, and are merged in when present.
     ``marker_ids`` — the ``<|uuid|>`` markers in ``[n]`` anchor order —
     reorders the citations so card numbering matches the inline anchors
-    whenever the ids line up.
+    whenever the ids line up. Each citation also carries the ``anchor``
+    number the BFF stamped for its file_id (``None`` for unanchored
+    annotations), so the UI can tell "no card for this anchor" apart from
+    a shifted anchor instead of re-binding it to the next card.
     """
     passages = _passages_by_file_id(response)
+    marker_order = {file_id: index for index, file_id in enumerate(marker_ids or [])}
     citations: list[dict] = []
     seen: set[tuple[str, str]] = set()
     for item in response.get("output", []):
@@ -449,9 +453,15 @@ def extract_citations(response: dict, marker_ids: list[str] | None = None) -> li
                 if key in seen:
                     continue
                 seen.add(key)
+                # 1-based anchor the BFF stamped for this file in the answer
+                # text; None when the annotation never got a marker.
+                citation["anchor"] = (
+                    marker_order[citation["file_id"]] + 1
+                    if citation["file_id"] in marker_order
+                    else None
+                )
                 citations.append(citation)
     if marker_ids:
-        marker_order = {file_id: index for index, file_id in enumerate(marker_ids)}
         citations.sort(
             key=lambda citation: marker_order.get(citation["file_id"], len(marker_order))
         )

@@ -16,6 +16,8 @@ export interface Citation {
   quote: string | null
   /** Passage relevance score from OGX file_search results, when available. */
   score: number | null
+  /** Inline `[n]` anchor the BFF stamped for this file, when known. */
+  anchor?: number | null
 }
 
 export interface SessionSummary {
