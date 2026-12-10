@@ -474,9 +474,25 @@ def configure_vllm_args(model: dict, env: dict[str, str]) -> None:
             raise ValueError("SERVING_REPETITION_PENALTY must be numeric") from None
         if not value.is_finite() or not 0 < value <= 2:
             raise ValueError("SERVING_REPETITION_PENALTY must be greater than 0 and at most 2")
-        args.extend(
-            ("--override-generation-config", json.dumps({"repetition_penalty": float(value)}))
-        )
+        if "--override-generation-config" in args:
+            index = args.index("--override-generation-config")
+            try:
+                existing = json.loads(args[index + 1])
+            except json.JSONDecodeError:
+                raise ValueError(
+                    "chart values carry an unparseable --override-generation-config"
+                ) from None
+            if not isinstance(existing, dict):
+                raise ValueError("--override-generation-config must be a JSON object")
+            existing["repetition_penalty"] = float(value)
+            args[index + 1] = json.dumps(existing)
+        else:
+            args.extend(
+                (
+                    "--override-generation-config",
+                    json.dumps({"repetition_penalty": float(value)}),
+                )
+            )
     model["args"] = args
 
 

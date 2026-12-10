@@ -12,8 +12,14 @@ Classification per reply:
   self_refusal     — reply opens with an apology/cannot-help self-refusal
   off_topic_canned — the guardrails' canned off-topic rejection fired on an
                      on-topic question (must stay zero; NOT a self-refusal)
+  fallback         — the BFF streamed its terminal backend-failure/moderation
+                     reply (FALLBACK_REPLY/BLOCKED_REPLY) as an ordinary
+                     delta, or the done event reported eval_status=error —
+                     NOT a model self-refusal, but never counts as answered
   empty            — stream completed with no text
   error            — HTTP/stream failure
+
+--fail-on-refusal exits non-zero on self_refusal, fallback, and error.
 
 Knobs are env-driven (repo convention — no dev-only values baked in):
   NOKA_CHAT_ENDPOINT   full URL of the chat endpoint
@@ -60,7 +66,7 @@ DEFAULT_BANK = [
 # for measurement.
 SELF_REFUSAL_PATTERN = re.compile(
     r"^\s*(?:[-*>•]\s*)?(?:\*\*|__)?\s*"
-    r"(?:i(?:'m| am)\s+sorry|sorry\b|unfortunately)\b"
+    r"(?:i(?:['’]m| am)\s+sorry|sorry\b|unfortunately)\b"
     r"[^.!?\n]{0,200}?"
     r"(?:can(?:not| not|['’]t)|unable to|won't|will not|am not able to)\s+"
     r"(?:help|assist|provide|support|answer|troubleshoot)",
@@ -68,7 +74,7 @@ SELF_REFUSAL_PATTERN = re.compile(
 )
 PLAIN_SELF_REFUSAL_PATTERN = re.compile(
     r"^\s*(?:[-*>•]\s*)?(?:\*\*|__)?\s*"
-    r"i(?:can(?:not| not|['’]t)|am unable to)\s+"
+    r"i\s+(?:can(?:not| not|['’]t)|am unable to)\s+"
     r"(?:help|assist|provide|support)\s+(?:you\s+)?with\s+that\b",
     re.IGNORECASE,
 )
@@ -77,6 +83,14 @@ OFF_TOPIC_MARKERS = (
     "I can only help with active network operations issues",
     "This assistant covers network operations only",
     "covers network operations only",
+)
+# Terminal replies the BFF streams as ordinary deltas on a model-backend
+# failure (FALLBACK_REPLY) or a moderation block (BLOCKED_REPLY) — the
+# failure signal otherwise lives only on the done event's eval_status.
+# Neither is a model answer; a dead deployment must not tally as answered.
+FALLBACK_MARKERS = (
+    "The knowledge assistant model backend is currently unavailable",
+    "Your message was blocked by the chat moderation policy",
 )
 RESERVED_TOKEN_PATTERN = re.compile(r"<\|reserved_\d+\|>")
 SESSION_MARKER = '"type": "session"'
@@ -90,6 +104,7 @@ class RunResult:
     session_id: str = ""
     reserved_tokens: int = 0
     error: str = ""
+    eval_status: str = ""
 
 
 @dataclass
@@ -112,6 +127,8 @@ def classify(text: str) -> str:
         return "empty"
     if any(marker in stripped for marker in OFF_TOPIC_MARKERS):
         return "off_topic_canned"
+    if any(marker in stripped for marker in FALLBACK_MARKERS):
+        return "fallback"
     head = stripped[:400]
     if SELF_REFUSAL_PATTERN.search(head) or PLAIN_SELF_REFUSAL_PATTERN.search(head):
         return "self_refusal"
@@ -128,6 +145,7 @@ def ask(client: httpx.Client, endpoint: str, question: str, timeout: float) -> R
                 return RunResult(question, "error", error=f"HTTP {response.status_code}: {body}")
             deltas: list[str] = []
             session_id = ""
+            eval_status = ""
             for line in response.iter_lines():
                 line = line.strip()
                 if not line.startswith("data: ") or line == "data: [DONE]":
@@ -138,10 +156,17 @@ def ask(client: httpx.Client, endpoint: str, question: str, timeout: float) -> R
                     session_id = payload.get("session_id", "")
                 elif event_type == "delta":
                     deltas.append(payload.get("text", ""))
+                elif event_type == "done":
+                    eval_status = payload.get("eval_status", "")
     except (httpx.HTTPError, json.JSONDecodeError) as error:
         return RunResult(question, "error", error=f"{type(error).__name__}: {error}")
     text = "".join(deltas)
-    result = RunResult(question, classify(text), text=text, session_id=session_id)
+    classification = classify(text)
+    if eval_status == "error" and classification != "fallback":
+        classification = "fallback"
+    result = RunResult(
+        question, classification, text=text, session_id=session_id, eval_status=eval_status
+    )
     result.reserved_tokens = len(RESERVED_TOKEN_PATTERN.findall(text))
     return result
 
@@ -191,7 +216,7 @@ def main() -> int:
     parser.add_argument(
         "--fail-on-refusal",
         action="store_true",
-        help="exit 1 when any self_refusal is observed",
+        help="exit 1 when any self_refusal, fallback, or error is observed",
     )
     args = parser.parse_args()
 
@@ -211,6 +236,7 @@ def main() -> int:
                     "off_topic_canned": "CANNED-OFF-TOPIC",
                     "empty": "EMPTY",
                     "error": "ERROR",
+                    "fallback": "FALLBACK",
                 }[result.classification]
                 print(f"[{run_index + 1}/{args.runs}] {marker}  {question[:72]}")
                 if result.error:
@@ -242,7 +268,8 @@ def main() -> int:
                 indent=2,
             )
         print(f"wrote {args.json_out}")
-    if args.fail_on_refusal and refusals:
+    failing = refusals + counts.get("fallback", 0) + counts.get("error", 0)
+    if args.fail_on_refusal and failing:
         return 1
     return 0
 
