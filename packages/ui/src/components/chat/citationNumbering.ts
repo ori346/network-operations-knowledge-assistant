@@ -12,6 +12,14 @@ import type { Citation } from "../../services/api"
 
 const ANCHOR_PATTERN = /\[(\d+)\]/g
 
+/**
+ * Suffix distinguishing an inline `[n]` no citation card claims. Without it
+ * an unclaimed anchor renders byte-identical to a valid card reference and
+ * every reader binds it to the nearest card — silent misattribution
+ * (APPENG-7272, e.g. `file-b` card 1 reached via the orphaned anchor `[1]`).
+ */
+const UNCLAIMED_ANCHOR_MARK = "†"
+
 /** Drop duplicate citations (same file_id and quote), keeping first-seen order. */
 export function uniqueCitations(citations: Citation[]): Citation[] {
   const seen = new Set<string>()
@@ -32,10 +40,11 @@ export function uniqueCitations(citations: Citation[]): Citation[] {
  * When the BFF transmits the anchor it stamped per citation (the
  * `anchor` field), each anchor `n` binds to the first card of the file
  * with that anchor; an anchor no card claims — a marker-stamped file
- * whose annotation never arrived — is left untouched rather than shifted
- * onto the next card. Legacy citations without `anchor` fall back to
- * file order: anchor `n` refers to the n-th distinct file in the citation
- * list (the BFF sorts citations into anchor order).
+ * whose annotation never arrived — keeps its number with a dagger
+ * suffix (`[n]†`) instead of shifting onto the next card or silently
+ * passing as a valid reference. Legacy citations without `anchor` fall
+ * back to file order: anchor `n` refers to the n-th distinct file in
+ * the citation list (the BFF sorts citations into anchor order).
  */
 export function reindexCitationAnchors(content: string, citations: Citation[]): string {
   const unique = uniqueCitations(citations)
@@ -63,7 +72,9 @@ export function reindexCitationAnchors(content: string, citations: Citation[]): 
     const fileIndex = Number(digits)
     if (useAnchors) {
       const card = firstCardByAnchor.get(fileIndex)
-      return card === undefined ? anchor : `[${card}]`
+      // An anchor no card claims keeps its number but is dagged so it cannot
+      // be mistaken for a live reference to the card that bears that number.
+      return card === undefined ? `[${fileIndex}]${UNCLAIMED_ANCHOR_MARK}` : `[${card}]`
     }
     if (fileIndex < 1 || fileIndex > fileOrder.length) return anchor
     return `[${firstCardByFile.get(fileOrder[fileIndex - 1])}]`
