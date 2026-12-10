@@ -52,9 +52,13 @@ export function reindexCitationAnchors(content: string, citations: Citation[]): 
     }
   })
 
-  // Old citations carry no anchor: derive order from the unique list.
+  // Anchor mode is keyed off the presence of the `anchor` field, not off a
+  // non-null value: the new BFF always sets the key (null for orphans), so a
+  // list of all-orphan citations must still anchor-bind and leave stamped
+  // markers untouched. Legacy stored sessions omit the field entirely and
+  // keep the positional fallback.
   const fileOrder = [...firstCardByFile.keys()]
-  const useAnchors = firstCardByAnchor.size > 0
+  const useAnchors = unique.some((citation) => citation.anchor !== undefined)
   return content.replace(ANCHOR_PATTERN, (anchor, digits: string) => {
     const fileIndex = Number(digits)
     if (useAnchors) {

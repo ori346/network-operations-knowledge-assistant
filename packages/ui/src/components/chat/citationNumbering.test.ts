@@ -50,6 +50,17 @@ describe("reindexCitationAnchors", () => {
     expect(reindexCitationAnchors("Check [1], then [2].", citations)).toBe("Check [1], then [1].")
   })
 
+  it("leaves anchored markers untouched when only orphan citations survive", () => {
+    // APPENG-7268: file-a and file-b were stamped with anchors [1] and [2]
+    // but produced no annotation; the only surviving citation is an orphan
+    // whose anchor is null. Anchor mode is keyed off anchor-field presence,
+    // so the markers must not re-bind positionally onto the orphan's card.
+    const citations: Citation[] = [
+      { file_id: "file-c", filename: null, quote: "orphan", score: null, anchor: null },
+    ]
+    expect(reindexCitationAnchors("Answer [1] and [2].", citations)).toBe("Answer [1] and [2].")
+  })
+
   it("binds anchors by the BFF anchor map even when citations arrive unsorted", () => {
     const citations: Citation[] = [
       { file_id: "file-orphan", filename: null, quote: "orphan", score: null, anchor: null },
