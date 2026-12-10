@@ -352,7 +352,11 @@ build-and-deploy:
 
 GPU_VALUES := $(if $(filter gpu,$(SERVING_DEVICE)),-f chart/values-gpu.yaml,)
 DEV_VALUES := $(if $(filter cpu-dev,$(SERVING_DEVICE)),-f chart/values-dev.yaml,)
-DEVICE_VALUES := $(GPU_VALUES) $(DEV_VALUES)
+# AUTH_ENABLED=true layers values-auth.yaml (OAuth proxy sidecar + serving
+# gate open); the ogx-run-config checksum hashes the same flags array, so
+# the checksum always matches the deployed values.
+AUTH_VALUES := $(if $(filter true,$(AUTH_ENABLED)),-f chart/values-auth.yaml,)
+DEVICE_VALUES := $(GPU_VALUES) $(DEV_VALUES) $(AUTH_VALUES)
 
 # Value flags shared by deploy and the ogx-run-config checksum render:
 # one definition so the checksum always hashes exactly the deployed
