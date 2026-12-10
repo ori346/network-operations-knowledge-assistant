@@ -40,25 +40,27 @@ describe("reindexCitationAnchors", () => {
     expect(reindexCitationAnchors("[1] [2] [3]", citations)).toBe("[1] [2] [4]")
   })
 
-  it("leaves an anchor unbound when its marker-stamped file has no citation", () => {
-    // APPENG-7268: file-a got anchor [1] but produced no citation card;
-    // file-b is anchor [2] and is the only card. [1] must stay untouched
-    // instead of shifting onto file-b's card.
+  it("daggers an anchor its marker-stamped file has no citation for", () => {
+    // APPENG-7268/7272: file-a got anchor [1] but produced no citation card;
+    // file-b is anchor [2] and is the only card. [1] must not shift onto
+    // file-b's card, and must not render identical to a live reference
+    // either — it keeps its number with a dagger.
     const citations: Citation[] = [
       { file_id: "file-b", filename: "amf-registration.md", quote: "quote B1", score: 0.7, anchor: 2 },
     ]
-    expect(reindexCitationAnchors("Check [1], then [2].", citations)).toBe("Check [1], then [1].")
+    expect(reindexCitationAnchors("Check [1], then [2].", citations)).toBe("Check [1]†, then [1].")
   })
 
-  it("leaves anchored markers untouched when only orphan citations survive", () => {
-    // APPENG-7268: file-a and file-b were stamped with anchors [1] and [2]
+  it("daggers anchored markers when only orphan citations survive", () => {
+    // APPENG-7272: file-a and file-b were stamped with anchors [1] and [2]
     // but produced no annotation; the only surviving citation is an orphan
     // whose anchor is null. Anchor mode is keyed off anchor-field presence,
-    // so the markers must not re-bind positionally onto the orphan's card.
+    // so the markers must not re-bind positionally onto the orphan's card,
+    // and must be distinguishable from a valid reference to it.
     const citations: Citation[] = [
       { file_id: "file-c", filename: null, quote: "orphan", score: null, anchor: null },
     ]
-    expect(reindexCitationAnchors("Answer [1] and [2].", citations)).toBe("Answer [1] and [2].")
+    expect(reindexCitationAnchors("Answer [1] and [2].", citations)).toBe("Answer [1]† and [2]†.")
   })
 
   it("binds anchors by the BFF anchor map even when citations arrive unsorted", () => {
@@ -77,6 +79,16 @@ describe("reindexCitationAnchors", () => {
       { file_id: "file-a", filename: null, quote: "a2", score: null, anchor: 1 },
     ]
     expect(reindexCitationAnchors("See [1].", citations)).toBe("See [1].")
+  })
+
+  it("keeps the dagger only on unclaimed anchors when valid ones sit alongside", () => {
+    // The ticket scenario end to end: [1] is an unannotated marker file
+    // (anchor 1, no card) while [2] is a real card, renumbered to 1. The
+    // rendered text must let a reader tell them apart.
+    const citations: Citation[] = [
+      { file_id: "file-b", filename: "amf-registration.md", quote: "quote B1", score: 0.7, anchor: 2 },
+    ]
+    expect(reindexCitationAnchors("See [1] and [2].", citations)).toBe("See [1]† and [1].")
   })
 })
 
