@@ -824,6 +824,14 @@ llm-service:
         # Lands the HF snapshot on the persistent model-cache PVC.
         - --download-dir
         - /model-cache
+        # gpt-oss-20b's generation_config.json carries no sampling keys,
+        # so vLLM would sample at temperature=1.0/top_p=1.0 — at that
+        # temperature the fine-tune intermittently emits its base-model
+        # refusal ("I'm sorry, I can't help with that.") on on-topic
+        # questions (APPENG-7269). Pin greedy decoding as the server-side
+        # default (merged over the model's generation_config.json).
+        - --override-generation-config
+        - '{"temperature": 0}'
       resources:
         limits:
           cpu: "8"
