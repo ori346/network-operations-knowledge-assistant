@@ -63,13 +63,20 @@ DEFAULT_BANK = [
 # Anchored at the start of the reply (allowing markdown bullets/bold) so a
 # legitimate answer that merely contains an apology is never flagged — the
 # same anchoring rule the rejected PR #112 detector used, applied here only
-# for measurement.
+# for measurement. The opener (apology) is optional so "I'm not able to
+# assist with this." matches without one; the bridge between opener and
+# refusal core is bounded and may not cross a sentence boundary, so an
+# answer that merely opens with condolences stays classified as answered.
+# The refusal core admits can't/cannot/unable to/not able to/won't/will
+# not plus a help-verb, with an optional first-person subject. "help but"
+# (as in "I can't help but notice...") is excluded via lookahead.
 SELF_REFUSAL_PATTERN = re.compile(
     r"^\s*(?:[-*>•]\s*)?(?:\*\*|__)?\s*"
-    r"(?:i(?:['’]m| am)\s+sorry|sorry\b|unfortunately)\b"
-    r"[^.!?\n]{0,200}?"
-    r"(?:can(?:not| not|['’]t)|unable to|won't|will not|am not able to)\s+"
-    r"(?:help|assist|provide|support|answer|troubleshoot)",
+    r"(?:(?:i(?:['’]m| am)\s+sorry|sorry\b|unfortunately|i\s+apologi[sz]e)\b"
+    r"[^.!?\n]{0,200}?)?"
+    r"(?:i(?:['’]m|\s+am)?\s+)?"
+    r"(?:can(?:not| not|['’]t)|unable to|not able to|won't|will not)\s+"
+    r"(?:help|assist|provide|support|answer|troubleshoot)(?!\s+but\b)",
     re.IGNORECASE | re.DOTALL,
 )
 PLAIN_SELF_REFUSAL_PATTERN = re.compile(
