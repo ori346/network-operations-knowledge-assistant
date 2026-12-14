@@ -7,6 +7,7 @@ synthetic values for the edge shapes (custom base model, HF token,
 missing llm-service entry).
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -696,3 +697,53 @@ def test_collection_reuse_with_shared_embeddings_allows_answer_relevancy(values)
     values["pipelines"]["evalEmbedding"] = {"url": "https://shared.example/v1"}
     config = config_from_values(values)
     assert "answer_relevancy" in config.ragas_metrics
+
+
+@pytest.mark.parametrize("mode", ["report", "enforce"])
+@pytest.mark.parametrize("mlflow_enabled", [True, False])
+def test_candidate_gate_binds_every_executor_input(values, tmp_path, mode, mlflow_enabled):
+    values["mlflow"]["enabled"] = mlflow_enabled
+    values["pipelines"]["gate"]["mode"] = mode
+    output = tmp_path / "candidate-gate.yaml"
+    compile_pipeline(config_from_values(values), values, output=output, gate=True)
+
+    _, version = yaml.safe_load_all(output.read_text(encoding="utf-8"))
+    spec = version["spec"]["pipelineSpec"]
+    components = spec["components"]
+    executors = spec["deploymentSpec"]["executors"]
+    for graph in (spec["root"], *components.values()):
+        for task_name, task in graph.get("dag", {}).get("tasks", {}).items():
+            component = components[task["componentRef"]["name"]]
+            if "executorLabel" not in component:
+                continue
+            args = executors[component["executorLabel"]]["container"]["args"]
+            placeholders = set(
+                re.findall(r"\{\{\$\.inputs\.parameters\['([^']+)'\]\}\}", " ".join(args))
+            )
+            bindings = task.get("inputs", {}).get("parameters", {})
+            assert placeholders <= bindings.keys(), task_name
+
+    evaluator = executors["exec-eval-hub-job"]["container"]["args"]
+    assert "--base-cache-key" not in evaluator
+    for name, executor in executors.items():
+        if name.startswith("exec-eval-hub-"):
+            container = executor["container"]
+            assert ("--experiment" in container["args"]) == mlflow_enabled
+            assert (
+                any(env["name"] == "MLFLOW_TRACKING_URI" for env in container.get("env", []))
+                == mlflow_enabled
+            )
+    if mode == "report":
+        resolver = executors["exec-resolve-report-candidate"]["container"]["args"]
+        publisher = executors["exec-publish-report"]["container"]["args"]
+        assert "--require-corpus-manifest" not in resolver
+        assert "--corpus-manifest-uri" not in resolver
+        assert "--corpus-manifest-sha256" not in resolver
+        assert publisher.count("--evidence-json") == 1
+    else:
+        base_evaluator = executors["exec-eval-hub-base-job"]["container"]["args"]
+        publisher = executors["exec-publish-gate"]["container"]["args"]
+        resolver = executors["exec-resolve-candidate"]["container"]["args"]
+        assert "--require-corpus-manifest" in resolver
+        assert "--base-cache-key" in base_evaluator
+        assert publisher.count("--evidence-json") == 3

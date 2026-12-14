@@ -12,11 +12,12 @@ class StubClient:
     looked_up: str = ""
     pipeline_id = "existing-pipeline-id"
 
-    def __init__(self, host, existing_token, verify_ssl):
-        self.host = host
+    def __init__(self, host, existing_token, verify_ssl, ssl_ca_cert):
+        assert verify_ssl
+        StubClient.ca_file = ssl_ca_cert
 
     def get_pipeline_id(self, name, *, namespace):
-        assert name == trigger_module.PIPELINE_DISPLAY_NAME
+        assert name in {trigger_module.PIPELINE_DISPLAY_NAME, trigger_module.GATE_DISPLAY_NAME}
         assert namespace == "noka"
         StubClient.looked_up = name
         return self.pipeline_id
@@ -119,6 +120,34 @@ def test_trigger_passes_none_when_no_params(stub_client):
         run_name="run",
     )
     assert StubClient.submitted["params"] is None
+
+
+def test_gate_trigger_disables_native_mlflow(stub_client, monkeypatch):
+    def create_run(self, *, run, _request_timeout):
+        assert self.api_client.configuration.ssl_ca_cert == "/cluster-ca.pem"
+        assert self.api_client.configuration.verify_ssl
+        request = self.api_client.sanitize_for_serialization(run)
+        assert request["pipeline_version_reference"] == {"pipeline_id": StubClient.pipeline_id}
+        assert request["plugins_input"] == {"mlflow": {"disabled": True}}
+        assert request["runtime_config"]["parameters"] == {
+            "checkpoint_uri": "s3://checkpoints/candidate"
+        }
+        return type("Run", (), {"run_id": "gate-run"})()
+
+    monkeypatch.setattr(
+        "noka_pipeline.up_pipeline.RunServiceApi.run_service_create_run", create_run
+    )
+    result = trigger(
+        host="https://ds-pipeline.example",
+        token="token",
+        namespace="noka",
+        params={"checkpoint_uri": "s3://checkpoints/candidate"},
+        run_name="gate-attempt",
+        display_name=trigger_module.GATE_DISPLAY_NAME,
+        ca_file="/cluster-ca.pem",
+    )
+    assert StubClient.ca_file == "/cluster-ca.pem"
+    assert result == {"run_id": "gate-run", "run_name": "gate-attempt"}
 
 
 def test_trigger_fails_clearly_when_pipeline_missing(stub_client):

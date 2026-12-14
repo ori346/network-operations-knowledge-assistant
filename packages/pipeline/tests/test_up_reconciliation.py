@@ -436,3 +436,83 @@ def test_hotel_wifi_requires_a_served_troubleshooting_answer(monkeypatch, reply,
     else:
         checks._check_hotel_wifi("https://chat.test")
     assert request.call_args.args[1] == {"message": checks.HOTEL_WIFI_QUESTION}
+
+
+def test_split_pipeline_retries_gate_without_retraining(tmp_path):
+    config = _gpu_config(tmp_path)
+    config.values["pipelines"]["gate"]["mode"] = "report"
+    controller = deploy.Orchestrator(config, Mock(), Mock(), retry_failed=True)
+    controller.compiled = SimpleNamespace(digest="training-version")
+    controller.compiled_gate = SimpleNamespace(digest="gate-version")
+    storage = Mock()
+    state = _state()
+    candidate = {"raw_uri": URI}
+    controller._read_candidate = Mock(return_value=candidate)
+    controller._gate_activation = Mock(return_value=deploy.Activation(URI, report_score=0.75))
+    controller._run_leg = Mock(side_effect=[RUN_ID, deploy.RunFailed("gate failed"), RUN_ID])
+
+    with pytest.raises(deploy.RunFailed, match="gate failed"):
+        controller._run_split_pipeline(Mock(), state, storage, "training-config")
+    activation = controller._run_split_pipeline(Mock(), state, storage, "training-config")
+
+    assert activation.report_score == 0.75
+    assert [call.args[4] for call in controller._run_leg.call_args_list] == [
+        controller.compiled,
+        controller.compiled_gate,
+        controller.compiled_gate,
+    ]
+    assert controller._run_leg.call_args.args[5]["checkpoint_uri"] == URI
+
+
+@pytest.mark.parametrize("gate", [True, False])
+def test_split_submission_only_gate_disables_native_mlflow(tmp_path, monkeypatch, gate):
+    controller = deploy.Orchestrator(_gpu_config(tmp_path), Mock(), Mock(), retry_failed=False)
+    controller.compiled = SimpleNamespace(pipeline_name="train")
+    controller.compiled_gate = SimpleNamespace(pipeline_name="gate")
+    compiled = controller.compiled_gate if gate else controller.compiled
+    pipeline = Mock()
+    pipeline.submit.return_value = RUN_ID
+    controller._observe_run = Mock(return_value="succeeded")
+    monkeypatch.setattr(deploy, "wait_for", lambda label, fetch, timeout: fetch())
+    monkeypatch.setattr(deploy, "_wait_for_run_release", lambda cluster, run_id: None)
+
+    run_id = controller._run_leg(pipeline, _state(), Mock(), "config", compiled, {}, "digest")
+
+    assert run_id == RUN_ID
+    assert pipeline.submit.call_args.kwargs == {"disable_native_mlflow": gate}
+
+
+@pytest.mark.parametrize("retained", ["", URI])
+def test_training_report_restores_drained_serving(tmp_path, monkeypatch, retained):
+    controller = deploy.Orchestrator(_gpu_config(tmp_path), Mock(), Mock(), retry_failed=False)
+    state = _state(verified_revision=3, training_serving_checkpoint=retained)
+    activation = deploy.Activation(URI, report_score=0.8)
+    controller._training_phase = Mock(return_value={})
+    controller._seed = Mock()
+    controller._storage = lambda: nullcontext(Mock())
+    controller._run_pipeline = Mock(return_value=activation)
+    controller._restore = Mock()
+    monkeypatch.setattr(deploy, "wait_moderation", Mock())
+
+    assert controller._train(state, URI, "seed", "training-config") == activation
+
+    if retained:
+        controller._restore.assert_not_called()
+    else:
+        controller._restore.assert_called_once_with(3, URI)
+    assert state.values["report_accuracy"] == 0.8
+
+
+def test_read_candidate_rejects_missing_raw_uri(tmp_path):
+    controller = deploy.Orchestrator(_gpu_config(tmp_path), Mock(), Mock(), retry_failed=False)
+    pipeline = Mock()
+    pipeline.read_record.return_value = {
+        "base_model": controller.config.values["serving"]["modelId"],
+        "manifest_sha256": "a" * 64,
+    }
+    storage = Mock()
+
+    with pytest.raises(deploy.RunFailed, match="usable candidate"):
+        controller._read_candidate(pipeline, storage, RUN_ID)
+
+    storage.read.assert_not_called()
