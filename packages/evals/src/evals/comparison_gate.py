@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from common.checkpoint_manifest import COMMIT_PATTERN, SHA256_PATTERN
-from common.evaluation_policy import COMPOSITE_FLOORS, DEMO_RUBRIC
+from common.evaluation_policy import COMPOSITE_FLOORS, DEMO_RUBRIC, REQUIRED_RAGAS_METRICS
 
 from evals.composite import (
     JUDGE_CORRECTNESS_THRESHOLD,
@@ -141,13 +141,20 @@ def _candidate(report: dict, candidate: dict, inputs: dict) -> None:
         raise ValueError("candidate base model differs from the frozen inputs")
     uri = _text(candidate.get("raw_uri"), "candidate raw URI")
     parsed = urlsplit(uri)
+    # In-place checkpoint reuse keeps the evaluated checkpoint under the
+    # ORIGIN run's S4 prefix, so preflight freezes the run id the raw URI
+    # must address into the manifest; without the frozen key (older
+    # manifests) it is this run.
+    checkpoint_run_id = _text(
+        inputs.get("checkpoint_run_id") or report["run_id"], "checkpoint run ID"
+    )
     if (
         parsed.scheme != "s3"
         or not parsed.netloc
         or parsed.query
         or parsed.fragment
         or parsed.path.split("/")[-2:]
-        != [inputs["base_model"].replace("/", "_"), f"pipeline-{report['run_id']}"]
+        != [inputs["base_model"].replace("/", "_"), f"pipeline-{checkpoint_run_id}"]
     ):
         raise ValueError("candidate raw URI does not address this run's S4 checkpoint")
     report["candidate_uri"] = uri
@@ -171,12 +178,17 @@ def _load_leg(directory: Path, report: dict) -> tuple[dict, dict]:
     leg = directory.name
     manifest = _json((directory / "leg.json").read_bytes())
     candidate_digest = None if leg == "base" else report["candidate_manifest_sha256"]
+    # Collection reuse: the legs carry the pinned PRIOR run's identity —
+    # exempt exactly the run-scoped fields (mirrors score's exemption; the
+    # per-file digests below still verify content). Frozen-manifest pin.
+    reuse_run_id = report.get("collection_reuse_run_id")
     expected = {
-        "run_id": report["run_id"],
+        "run_id": reuse_run_id or report["run_id"],
         "leg": leg,
-        "inputs_sha256": report["inputs_sha256"],
         "candidate_manifest_sha256": candidate_digest,
     }
+    if reuse_run_id is None:
+        expected["inputs_sha256"] = report["inputs_sha256"]
     _versioned(manifest, leg)
     if any(key not in manifest or manifest[key] != value for key, value in expected.items()):
         raise ValueError(f"{leg} identity differs from the frozen inputs or candidate")
@@ -274,16 +286,74 @@ def _mcq(document: dict, counts: dict[str, int]) -> dict:
     return scores
 
 
-def _ragas(document: dict, noc_responses: dict, answerable_ids: set[str]) -> dict:
-    means = _object(document.get("means"), "RAGAS means", RAGAS_METRICS)
-    scored = _object(document.get("scored_counts"), "RAGAS scored counts", RAGAS_METRICS)
-    expected = _object(document.get("expected_counts"), "RAGAS expected counts", RAGAS_METRICS)
+def _min_ragas_coverage(inputs: dict) -> float:
+    """Manifest-frozen minimum RAGAS coverage per metric (default 1.0 =
+    every fixture must carry the metric — the pre-partial-evidence
+    behavior). A value below 1 authorizes scoring a metric over the
+    fixtures the judge endpoint could actually grade; the gate still
+    rejects a coverage below the floor, so a mass failure cannot pass."""
+    value = inputs.get("ragas_min_coverage", 1.0)
+    if type(value) not in (int, float) or not 0 < value <= 1:
+        raise ValueError("ragas_min_coverage must be a fraction in (0, 1]")
+    return float(value)
+
+
+def _active_ragas_metrics(inputs: dict) -> tuple[str, ...]:
+    """The metric set frozen at preflight (absent = every supported
+    metric — the pre-subset behavior). The gate then binds the evidence
+    to exactly this set: dropping a metric is an explicit, auditable
+    deployment decision recorded in the manifest, not a gap in the
+    report."""
+    names = inputs.get("ragas_metrics", list(RAGAS_METRICS))
+    if (
+        not isinstance(names, list)
+        or not names
+        or set(names) - set(RAGAS_METRICS)
+        or len(set(names)) != len(names)
+    ):
+        raise ValueError("ragas_metrics must be a non-empty subset of the supported RAGAS metrics")
+    if not set(REQUIRED_RAGAS_METRICS) <= set(names):
+        raise ValueError(
+            "ragas_metrics must keep the required metrics: " + ", ".join(REQUIRED_RAGAS_METRICS)
+        )
+    return tuple(name for name in RAGAS_METRICS if name in set(names))
+
+
+def _metric_values(value: object, label: str, allowed: tuple[str, ...]) -> dict:
+    """A per-fixture RAGAS values object: a subset (possibly empty) of the
+    frozen metric set. Empty means the judge graded none of the metrics
+    for this row (partial evidence) — the per-metric coverage check
+    enforces completeness, so an empty dict is valid here."""
+    if not isinstance(value, dict) or set(value) - set(allowed):
+        raise ValueError(f"{label} has invalid or incomplete keys")
+    return value
+
+
+def _ragas(
+    document: dict,
+    noc_responses: dict,
+    answerable_ids: set[str],
+    min_coverage: float,
+    active: tuple[str, ...],
+) -> dict:
+    means = _object(document.get("means"), "RAGAS means", active)
+    scored = _object(document.get("scored_counts"), "RAGAS scored counts", active)
+    expected = _object(document.get("expected_counts"), "RAGAS expected counts", active)
     rows = _scored_rows(document.get("details"), answerable_ids, "RAGAS")
-    by_metric = {metric: [] for metric in RAGAS_METRICS}
+    by_metric = {metric: [] for metric in active}
     for row_id, row in rows.items():
         response = noc_responses[row_id]
         no_evidence = response["status"] == "policy_refusal" or not response["retrieved_contexts"]
-        values = _object(row.get("values"), "RAGAS row metrics", RAGAS_METRICS)
+        values = _metric_values(row.get("values"), "RAGAS row metrics", active)
+        if no_evidence:
+            # Refusals/empty retrievals are scored deterministically (never
+            # sent to the judge), so an omitting one is a writer bug, not
+            # partial evidence — require the explicit zero for every
+            # active metric or the 0.0 penalty could be skipped.
+            if set(values) != set(active):
+                raise ValueError(
+                    "no-evidence RAGAS rows must carry a value for every active metric"
+                )
         for metric, value in values.items():
             score = _score(value, metric)
             if no_evidence and score != 0:
@@ -291,10 +361,17 @@ def _ragas(document: dict, noc_responses: dict, answerable_ids: set[str]) -> dic
                     "RAGAS must score an answerable refusal or empty retrieval as zero"
                 )
             by_metric[metric].append(score)
+    row_count = len(rows)
     scores = {}
     for metric, values in by_metric.items():
         _same_count(scored[metric], len(values), metric)
-        _same_count(expected[metric], len(values), metric)
+        _same_count(expected[metric], row_count, metric)
+        coverage = len(values) / row_count
+        if coverage < min_coverage:
+            raise ValueError(
+                f"RAGAS {metric} coverage {coverage:.3f} is below the manifest minimum "
+                f"{min_coverage}"
+            )
         scores[metric] = fmean(values)
         _same_mean(means[metric], scores[metric], metric)
     return scores
@@ -365,7 +442,13 @@ def _evaluate(directory: Path, report: dict, inputs: dict) -> None:
             "counts": counts,
         }
         if is_rag:
-            ragas = _ragas(_json(files["ragas.json"]), responses["noc"], answerable_ids)
+            ragas = _ragas(
+                _json(files["ragas.json"]),
+                responses["noc"],
+                answerable_ids,
+                _min_ragas_coverage(inputs),
+                _active_ragas_metrics(inputs),
+            )
             summary.update(ragas=ragas, ragas_count=len(answerable_ids))
         else:
             mcq[leg] = _mcq(_json(files["results.json"]), sample_counts)
@@ -410,6 +493,8 @@ def comparison_report(directory: Path) -> dict:
         inputs = _json(raw)
         report["inputs_sha256"] = hashlib.sha256(raw).hexdigest()
         report["run_id"] = _versioned(inputs, "inputs")
+        if inputs.get("collection_reuse_run_id"):
+            report["collection_reuse_run_id"] = inputs.get("collection_reuse_run_id")
         _identities(inputs, report)
         _candidate(report, _json((directory / "candidate.json").read_bytes()), inputs)
         _evaluate(directory, report, inputs)

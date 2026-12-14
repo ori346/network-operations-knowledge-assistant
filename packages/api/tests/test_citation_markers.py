@@ -27,9 +27,11 @@ def make_settings(**overrides) -> SimpleNamespace:
         ogx_vector_store_id="",
         ogx_api_key="",
         ogx_max_output_tokens=32768,
+        ogx_reasoning_effort="",
         guardrails_enabled=False,
         model_timeout_seconds=60.0,
         ogx_vector_store_ttl_seconds=300.0,
+        max_file_search_calls=1,
     )
     settings.update(overrides)
     return SimpleNamespace(**settings)

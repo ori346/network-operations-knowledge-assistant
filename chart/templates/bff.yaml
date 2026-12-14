@@ -23,9 +23,15 @@ spec:
         noka.io/helm-revision: {{ .Release.Revision | quote }}
     spec:
       {{- include "noka.waitForPromotedPredictor" . | nindent 6 }}
-      {{- if .Values.auth.enabled }}
-      serviceAccountName: noka-oauth-proxy
-      {{- end }}
+      {{- /* Render the service account unconditionally. Rendering nothing
+             when auth is off leaves a live object's OAuth-era
+             serviceAccountName in place forever: helm's three-way merge
+             only patches fields present in a rendered manifest, and both
+             its stored revisions lack the field, so no upgrade ever
+             removes it (dev02 2026-12-14: the stale noka-oauth-proxy
+             reference outlived its ServiceAccount and blocked every pod
+             creation with "serviceaccount not found"). */}}
+      serviceAccountName: {{ if .Values.auth.enabled }}noka-oauth-proxy{{ else }}default{{ end }}
       containers:
         - name: bff
           {{- $image := include "noka.image" (dict "root" . "component" .Values.bff) }}
@@ -70,6 +76,16 @@ spec:
               value: {{ $modelHealthUrl | quote }}
             - name: MODEL_TIMEOUT_SECONDS
               value: {{ .Values.bff.modelTimeoutSeconds | quote }}
+            {{- /* Named for the BFF Settings field (pydantic-settings maps env
+                   names 1:1 to field names, no BFF_ prefix); a mismatched name
+                   is silently ignored and the default cap of 1 applies. */}}
+            - name: MAX_FILE_SEARCH_CALLS
+              value: {{ .Values.bff.maxFileSearchCalls | quote }}
+            {{- /* Empty keeps OGX/vLLM's default reasoning effort; "low"
+                   stops the tuned gpt-oss burning its output budget on
+                   thinking in the file_search agent loop (APPENG-7279). */}}
+            - name: OGX_REASONING_EFFORT
+              value: {{ .Values.bff.ogxReasoningEffort | quote }}
             - name: S4_HEALTH_URL
               value: http://s4:7480
             {{- if .Values.mlflow.enabled }}

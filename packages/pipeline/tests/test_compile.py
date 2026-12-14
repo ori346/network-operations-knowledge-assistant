@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from common.evaluation_policy import RAGAS_METRICS
 from noka_pipeline.compile import (
     DEFAULT_OUTPUT,
     DEFAULT_VALUES,
@@ -40,7 +41,7 @@ def minimal_values(**overrides) -> dict:
         "bff": {"image": "noka-bff", "ogxVectorStoreName": "noc-corpus"},
         "evals": {"job": {"image": "noka-evals", "experimentName": "noka-evals"}},
         "embedding": {"modelId": "org/test-embed"},
-        "pipelines": {"evalVllmImage": "vllm/vllm-openai:v0.34.0"},
+        "pipelines": {"evalVllmImage": "vllm/vllm-openai:v0.35.0"},
         "osft": {
             "image": "noka-osft-trainer",
             "baseModel": "openai/gpt-oss-20b",
@@ -103,7 +104,7 @@ def test_config_from_real_chart_values(values):
 
     assert config.images.bootstrap == "quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0"
     assert config.images.trainer == "quay.io/rh-ai-quickstart/noka-osft-trainer:0.1.0"
-    assert config.images.vllm == "vllm/vllm-openai:v0.34.0"
+    assert config.images.vllm == "vllm/vllm-openai:v0.35.0"
     assert config.base_model == "openai/gpt-oss-20b"
     assert config.bucket == "noka-artifacts"
     # The model-cache PVC download-dir does not apply (emptyDir, no PVC).
@@ -190,6 +191,26 @@ def test_config_defaults_pipelines_knobs_when_values_omit_them():
     assert config.endpoints_wait_seconds == 1800.0
     assert not config.ragas_judge_url
     assert not config.ragas_judge_model
+
+
+def test_metric_subset_follows_the_values_knob_in_canonical_order(values):
+    values["pipelines"]["ragasJudge"]["metrics"] = ["context_recall", "faithfulness"]
+    config = config_from_values(values)
+    assert config.ragas_metrics == ("faithfulness", "context_recall")
+
+
+def test_metric_subset_defaults_to_every_supported_metric(values):
+    assert config_from_values(values).ragas_metrics == RAGAS_METRICS
+
+
+@pytest.mark.parametrize(
+    "metrics",
+    [["relevance"], ["faithfulness", "faithfulness"], ["context_recall,bogus"], "faithfulness"],
+)
+def test_metric_subset_fails_loudly_outside_the_supported_names(values, metrics):
+    values["pipelines"]["ragasJudge"]["metrics"] = metrics
+    with pytest.raises(SystemExit):
+        config_from_values(values)
 
 
 def test_checked_in_manifest_matches_a_fresh_compile(values, tmp_path: Path):
@@ -604,3 +625,74 @@ def test_checked_in_manifest_matches_chart_values(values, tmp_path: Path):
         "committed one); recompile with the default SERVING_DEVICE and "
         "commit the result"
     )
+
+
+def test_metric_subset_cannot_drop_the_required_metrics(values):
+    """faithfulness is indexed unconditionally by the promotion policy's
+    absolute checks — a subset dropping it must fail at compile, not crash
+    the gate with a KeyError after hours of scoring."""
+    values["pipelines"]["ragasJudge"]["metrics"] = ["context_recall"]
+    with pytest.raises(SystemExit, match="required metrics"):
+        config_from_values(values)
+
+
+@pytest.mark.parametrize(
+    "strictness",
+    [0, -1, "3", 1.5, True],
+)
+def test_ragas_strictness_must_be_a_positive_integer(values, strictness):
+    values["pipelines"]["ragasJudge"]["strictness"] = strictness
+    with pytest.raises(SystemExit, match="strictness"):
+        config_from_values(values)
+
+
+def test_executor_tolerations_default_to_empty(values):
+    """The public quickstart manifest stays cluster-agnostic: without the
+    chart/env knob, no tolerations are baked into any KFP executor."""
+    config = config_from_values(values)
+    assert config.executor_tolerations == []
+
+
+def test_executor_tolerations_flow_from_the_values_knob(values):
+    values["pipelines"]["executorTolerations"] = [
+        {"key": "g6e-gpu", "operator": "Exists", "effect": "NoSchedule"}
+    ]
+    config = config_from_values(values)
+    assert config.executor_tolerations == [
+        {"key": "g6e-gpu", "operator": "Exists", "effect": "NoSchedule"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "tolerations",
+    [{"key": "g6e-gpu"}, [{"effect": "NoSchedule"}], [{"key": "k", "bogus": 1}], "x"],
+)
+def test_executor_tolerations_reject_malformed_entries(values, tolerations):
+    values["pipelines"]["executorTolerations"] = tolerations
+    with pytest.raises(SystemExit, match="executorTolerations"):
+        config_from_values(values)
+
+
+def test_collection_reuse_with_run_local_embeddings_rejects_answer_relevancy(values):
+    """The reuse DAG never starts the per-run OGX embedding service, so
+    answer_relevancy (the only metric that calls it) would fail every
+    score call — reject the combination at compile time."""
+    values["pipelines"]["evalReuseCollectionsRunId"] = "ef870282-cac2-4f47-b250-d37fa6bee62a"
+    values["pipelines"]["evalEmbedding"] = {"url": "run-local"}
+    with pytest.raises(SystemExit, match="answer_relevancy"):
+        config_from_values(values)
+
+
+def test_collection_reuse_with_run_local_embeddings_allows_dropped_answer_relevancy(values):
+    values["pipelines"]["evalReuseCollectionsRunId"] = "ef870282-cac2-4f47-b250-d37fa6bee62a"
+    values["pipelines"]["evalEmbedding"] = {"url": "run-local"}
+    values["pipelines"]["ragasJudge"]["metrics"] = ["context_recall", "faithfulness"]
+    config = config_from_values(values)
+    assert config.reuse_collections_run_id == "ef870282-cac2-4f47-b250-d37fa6bee62a"
+
+
+def test_collection_reuse_with_shared_embeddings_allows_answer_relevancy(values):
+    values["pipelines"]["evalReuseCollectionsRunId"] = "ef870282-cac2-4f47-b250-d37fa6bee62a"
+    values["pipelines"]["evalEmbedding"] = {"url": "https://shared.example/v1"}
+    config = config_from_values(values)
+    assert "answer_relevancy" in config.ragas_metrics

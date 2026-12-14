@@ -40,12 +40,24 @@ class Settings(BaseSettings):
     # exceed the largest expected prompt. The CPU demo path (8k ctx) should
     # override lower via OGX_MAX_OUTPUT_TOKENS.
     ogx_max_output_tokens: int = 32768
+    # OpenAI Responses `reasoning.effort` forwarded to OGX ("low"/"medium"/
+    # "high"; empty omits the field). The tuned gpt-oss defaults to high and
+    # can burn the whole output budget on thinking when the file_search agent
+    # loop feeds tool results back (vLLM 0.34.0 harmony mis-parse,
+    # APPENG-7279); "low" eliminates the token-burn loop.
+    ogx_reasoning_effort: str = ""
     # How long a name-resolved vector-store id stays cached. A re-seed
     # recreates the store under a new vs_<uuid>; without expiry (or a 404
     # invalidation on /search) the BFF would serve the stale id until a
     # restart.
     ogx_vector_store_ttl_seconds: float = 300.0
     model_timeout_seconds: float = 60.0
+    # Per-request cap on built-in file_search calls forwarded to OGX as
+    # max_tool_calls. Default 1 keeps the production behavior; the eval and
+    # production overlays can raise it — models that ask for more searches
+    # get their extra calls executed instead of skipped (skipped calls left
+    # intermittent degraded evidence in the 2026-12-10 RAG eval leg).
+    max_file_search_calls: int = 1
     chat_system_prompt: str = DEFAULT_SYSTEM_PROMPT
     # Services-status probes (GET /api/status); an empty URL skips the probe.
     model_health_url: str = DEFAULT_MODEL_HEALTH_URL
