@@ -91,6 +91,13 @@ The chat API sends questions to OGX, which retrieves indexed runbook passages an
 - GPU: 1 NVIDIA GPU — verified on L40S; A10G and A100 80GB also work (the predictor tolerates the standard GPU-node taints)
 - Storage: 30 GiB persistent model-cache PVC (holds the ~13 GB GPT-OSS 20B MXFP4 snapshot across restarts) plus 10 GiB ephemeral scratch
 
+**Fine-tuning pipeline (`make up` with `RUN_FINETUNE_PIPELINE=true`):**
+- GPU: at least 3 GPU workers — FSDP2 shards the ~39 GiB BF16 GPT-OSS 20B across workers, and a single card OOMs at any sequence length. Verified on 5 nodes with one L40S (48 GB) each, peaking at ~17.6 GiB per card; the chart defaults to 8 workers on 48 GB cards (4 on A100 80GB). Set `OSFT_NUM_NODES` to the cards free at submit time — `make up` preflight fails fast with "Profile needs N GPU nodes. Reduce OSFT_NUM_NODES or add capacity." instead of hanging mid-train.
+- One GPU per node is enough; A10G (24 GB) and L40S (48 GB) both work — the trainer tolerates the standard GPU taints plus the `g5-gpu` and `g6e-gpu` taints.
+- Memory: 52 GiB (request) / 56 GiB (limit) per trainer pod; rank0 additionally lands on a node meeting `OSFT_RANK0_MIN_NODE_MEMORY_GIB`.
+- The candidate-gate leg reuses GPU capacity the trainer vacates, so no extra cards are needed for evaluation.
+- Training speed is interconnect-bound, not GPU-bound: extra workers beyond ~3 barely change step time; `OSFT_EFFECTIVE_BATCH_SIZE` is the real speed lever.
+
 **LLM — CPU path (vLLM CPU ServingRuntime + KServe, chart default):**
 - CPU: 4 vCPU (request) / 8 vCPU (limit)
 - Memory: 12 GiB (request) / 24 GiB (limit)
@@ -268,7 +275,7 @@ To remove the deployment:
    make undeploy NAMESPACE=<your-namespace>
    ```
 
-2. Helm keeps the model cache. Uninstall can delete the Helm-managed `s4-data` and `ogx-ai-data` claims. Back up any application data you need before uninstalling. Deleting the project also removes its remaining claims and other namespaced resources.
+2. Helm keeps the model cache and the `s4-data` bucket claim (the chart renders both with `helm.sh/resource-policy: keep`), so the frozen dataset, model mirrors, and promoted checkpoints survive a reinstall. Uninstall can still delete the Helm-managed `ogx-ai-data` claim — back up any application data you need before uninstalling. Deleting the project also removes its remaining claims and other namespaced resources.
 
 ## Repository structure
 
@@ -340,9 +347,11 @@ On OpenShift, `make up` reconciles the Helm release and seeds and verifies the c
 
 ### Fine-tuning pipelines
 
-Set `SERVING_DEVICE=gpu` and `RUN_FINETUNE_PIPELINE=true` in `.env`. The cluster needs Data Science Pipelines, Kubeflow Trainer v2, an Eval Hub tenant, and MLflow. Set `EVAL_HUB_URL`, `EVAL_HUB_NAMESPACE`, and `EVAL_HUB_PROVIDER_ID` for the tenant that runs the benchmark jobs.
+Set `SERVING_DEVICE=gpu` and `RUN_FINETUNE_PIPELINE=true` in `.env`. The cluster needs Data Science Pipelines, Kubeflow Trainer v2, MLflow, and an Eval Hub (the TrustyAI operator's EVALHUB service).
 
-Build and push the `noka-evals` image. Register the digest-pinned image in Eval Hub with a token that can manage providers in the selected tenant. Use the returned provider ID in `.env`.
+**Fresh cluster (recommended)**: set `EVAL_HUB_CREATE=true` in `.env`. `make up` creates the project's own EvalHub instance in the release namespace, waits for its route, registers the digest-pinned `noka-evals` image as the `telecom-qa` benchmark provider, and wires both into the gate automatically — no manual Eval Hub setup.
+
+**Existing Eval Hub tenant**: set `EVAL_HUB_URL`, `EVAL_HUB_NAMESPACE`, and `EVAL_HUB_PROVIDER_ID` instead. To register the digest-pinned `noka-evals` image with a token that can manage providers in the selected tenant, use the returned provider ID in `.env`.
 
 ```bash
 EVAL_HUB_TOKEN="$(oc whoami -t)" uv run --package noka-evals --group evalhub \

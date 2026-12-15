@@ -8,14 +8,15 @@ from tempfile import TemporaryDirectory
 from urllib.error import URLError
 
 from botocore.exceptions import BotoCoreError, ClientError
-from noka_pipeline.compile import GATE_MANIFEST, TRAIN_MANIFEST
+from noka_pipeline.compile import GATE_MANIFEST, TRAIN_MANIFEST, config_from_values
 from noka_pipeline.up_pipeline import PipelineError
 
 from .checks import INFRA_TIMEOUT, check_served_hotel_wifi
 from .cluster import HELM_TIMEOUT, Cluster, UpError, command, request, wait_for
 from .config import name_for_cluster, read_env, resolve, validate_comparison_profile
 from .deploy import Orchestrator, compile_deployment
-from .eval_pins import _resolve_revision, resolve_comparison_pins
+from .eval_pins import _pin_image, _resolve_revision, resolve_comparison_pins
+from .evalhub_discovery import ensure_evalhub_url, register_evalhub_provider
 from .judge_discovery import discover_judge
 from .release import Release
 
@@ -103,7 +104,10 @@ def _attempt(label: str, operation) -> bool:
 
 
 def _resolve_pins(config) -> None:
-    if config.values.get("pipelines", {}).get("gate", {}).get("url"):
+    gate = config.values.get("pipelines", {}).get("gate", {})
+    # A create-mode gate resolves its URL from the cluster after this
+    # check; its pins are the split-gate set either way.
+    if gate.get("url") or gate.get("create"):
         osft = config.values["osft"]
         model = osft.get("baseModel") or config.values["serving"]["modelId"]
         _resolve_revision(osft, "baseRevision", "OSFT_BASE_REVISION", "models", model)
@@ -144,10 +148,18 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             Cluster(namespace, context), experiment, judge
         ),
     )
-    if config.run_finetune and args.action != "preflight":
-        _resolve_pins(config)
+    gate = config.values.get("pipelines", {}).get("gate", {})
+    # compile and compose are cluster-free: everything below the early
+    # returns needs oc, and the EvalHub steps mutate the live cluster.
     if args.action == "compile":
-        gate = config.values.get("pipelines", {}).get("gate", {})
+        if gate.get("create") and not gate.get("url"):
+            raise UpError(
+                "Split-gate compile needs EVAL_HUB_URL. Run make up with "
+                "EVAL_HUB_CREATE=true once to create the instance, or set "
+                "EVAL_HUB_URL explicitly."
+            )
+        if config.run_finetune:
+            _resolve_pins(config)
         if gate.get("url"):
             for leg, name in (("train", TRAIN_MANIFEST), ("gate", GATE_MANIFEST)):
                 output = args.output.with_name(name)
@@ -161,6 +173,20 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         _compose(root, args.env_file, args.action == "up")
         return 0
     cluster = Cluster(config.namespace, config.context)
+    if args.action == "up" and gate.get("create"):
+        # Resolve the URL before the pins so the split-gate branch runs;
+        # the provider registration follows once the image is pinned.
+        ensure_evalhub_url(cluster, gate, config.namespace)
+    if config.run_finetune and args.action == "up":
+        _resolve_pins(config)
+        if gate.get("create"):
+            register_evalhub_provider(
+                cluster,
+                gate,
+                _pin_image("EVAL_RUNNER_IMAGE", config_from_values(config.values).images.evals),
+                gate.get("namespace") or config.namespace,
+                ca_file=config.kfp_ca_file,
+            )
     if args.action == "preflight":
         return _preflight(config, cluster, root)
     with TemporaryDirectory(prefix="noka-up-") as workdir:

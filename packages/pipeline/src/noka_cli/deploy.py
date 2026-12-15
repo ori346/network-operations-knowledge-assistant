@@ -273,11 +273,11 @@ class Orchestrator:
 
     def reconcile(self, state: ReleaseState) -> str:
         status = self.release.status()
-        previous = int(state.values.get("verified_revision", 0))
+        previous = _verified_revision(status, state)
         self._recover_helm(status, previous, state)
         chosen = ""
         if self.config.mode == "gpu":
-            chosen = self.config.checkpoint_uri or state.values.get("verified_checkpoint", "")
+            chosen = self.config.checkpoint_uri or self._recorded_checkpoint(state)
         if not chosen and self.config.mode == "gpu" and not self.compiled:
             raise UpError("GPU chat needs PROMOTED_CHECKPOINT_URI or RUN_FINETUNE_PIPELINE=true.")
         active_attempt = attempt_in_progress(state)
@@ -525,6 +525,9 @@ class Orchestrator:
             teacher = not self.cluster.get("configmap", _teacher_ack_name(run_id))
         if attempt_in_progress(state):
             retained = state.values.get("training_serving_checkpoint", "")
+            if retained and not self._checkpoint_exists(retained):
+                retained = ""
+                state.save(training_serving_checkpoint="")
         else:
             retained = self._retain_serving(chosen, training=True, teacher=teacher)
             state.save(training_serving_checkpoint=retained)
@@ -554,6 +557,46 @@ class Orchestrator:
         raise UpError(
             "Serving shares the required GPU capacity. Set ALLOW_SERVING_DOWNTIME=true to drain chat."
         )
+
+    def _checkpoint_exists(self, checkpoint: str) -> bool:
+        """Whether the checkpoint still has its S4 completion marker.
+
+        The S4 bucket can be wiped independently of the release state (a
+        reinstall without the PVC keep policy did exactly that), so a
+        recorded checkpoint must be existence-checked before serving
+        retains it; retaining a missing checkpoint crash-loops the held
+        predictor on fetch.
+        """
+        if not checkpoint:
+            return False
+        with self._storage() as storage:
+            try:
+                storage.check_checkpoint(checkpoint, self.config.values["serving"]["modelId"])
+            except UpError:
+                return False
+        return True
+
+    def _recorded_checkpoint(self, state: ReleaseState) -> str:
+        """The state's verified checkpoint, dropped when its data is gone."""
+        checkpoint = state.values.get("verified_checkpoint", "")
+        if not checkpoint or self._checkpoint_exists(checkpoint):
+            return checkpoint
+        print(
+            f"Recorded checkpoint {checkpoint} no longer exists in S4; dropping it.",
+            flush=True,
+        )
+        state.save(
+            verified_checkpoint="",
+            verified_manifest_sha256="",
+            # The training digest must go with it: a surviving digest makes
+            # _reconcile_training treat the training as still verified and
+            # hand an empty checkpoint to activation.
+            verified_training_digest="",
+            training_serving_checkpoint="",
+            pending_checkpoint="",
+            pending_manifest_sha256="",
+        )
+        return ""
 
     def _run_pipeline(
         self, state: ReleaseState, storage: Storage, training_config: str
@@ -739,6 +782,10 @@ class Orchestrator:
             self.config.namespace,
             ca_file=self.config.kfp_ca_file,
             read_object=storage.read,
+            # An oc session can expire while a run is observed for hours;
+            # on HTTP 401 the client re-reads the token from the kubeconfig
+            # instead of dying at "Waiting for KFP run".
+            token_provider=lambda: self.cluster.oc("whoami", "-t").strip(),
         )
 
     def _get_or_submit(
@@ -916,6 +963,10 @@ class Orchestrator:
             verified_manifest_sha256=manifest_sha256,
             verified_training_digest=activation.training_digest,
             verified_revision=revision,
+            # Ties the revision to this release generation so a helm
+            # reinstall (revisions restart at 1) cannot leave _verified_revision
+            # trusting a revision the recreated release never had.
+            verified_release=self.release.status().get("info", {}).get("first_deployed", ""),
             verified_phase=configuration,
             pending_checkpoint="",
             attempt="",
@@ -959,6 +1010,35 @@ def attempt_in_progress(state: ReleaseState) -> bool:
     return bool(
         values.get("attempt") and not (values.get("failure") or values.get("pending_checkpoint"))
     )
+
+
+def _verified_revision(status: dict, state: ReleaseState) -> int:
+    """Drop verified-helm state that outlived a release recreation.
+
+    The state ConfigMap survives a helm uninstall + reinstall, but the
+    release's revision numbering restarts at 1: a verified_revision from
+    the old generation then fails every restore with
+    "release has no N version" instead of treating the release as
+    unverified. A revision is trusted only while it could belong to this
+    release generation's history.
+    """
+    recorded = int(state.values.get("verified_revision", 0))
+    if not recorded:
+        return 0
+    live = int(status.get("version") or 0)
+    generation = status.get("info", {}).get("first_deployed", "")
+    stamped = state.values.get("verified_release", "")
+    if recorded <= live and stamped in ("", generation):
+        return recorded
+    state.save(
+        verified_revision=0,
+        verified_checkpoint="",
+        verified_manifest_sha256="",
+        verified_training_digest="",
+        verified_phase="",
+        verified_release="",
+    )
+    return 0
 
 
 def _verify_vector_store(cluster: Cluster, name: str) -> None:

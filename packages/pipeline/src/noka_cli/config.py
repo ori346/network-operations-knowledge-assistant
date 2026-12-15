@@ -329,15 +329,24 @@ def apply_gpu_taint(values: dict, key: str) -> None:
 
 def configure_gpu(values: dict, env: dict[str, str], profile: str) -> None:
     product = env.get("GPU_PRODUCT") or GPU_PROFILES[profile]
+    # OSFT_GPU_PRODUCT (default: the profile product) lets the trainer
+    # shard across other free GPU nodes while serving, the teacher, and
+    # the embeddings stay pinned to the profile card. "any" unpins the
+    # trainer; rank placement (OSFT_RANK0_MIN_NODE_MEMORY_GIB) still
+    # lands rank0 on a node with enough memory.
+    osft_product = env.get("OSFT_GPU_PRODUCT") or product
     if product:
         selector = {GPU_PRODUCT_LABEL: product}
         values["serving"]["promotedNodeSelector"] = selector.copy()
-        values["osft"]["nodeSelector"] = selector.copy()
         values["llm-service"]["models"][model_dns_name(values["serving"]["modelId"])][
             "nodeSelector"
         ] = selector.copy()
         values["sdg"]["teacher"]["nodeSelector"] = selector.copy()
         values["embedding"]["vllm"]["nodeSelector"] = selector.copy()
+    if osft_product and osft_product != "any":
+        values["osft"]["nodeSelector"] = {GPU_PRODUCT_LABEL: osft_product}
+    else:
+        values["osft"]["nodeSelector"] = {}
     osft = values["osft"]
     if profile == "a100-80gb":
         osft["numNodes"] = A100_80GB_OSFT_NODES
@@ -735,11 +744,15 @@ def configure_gate(values: dict, env: dict[str, str], namespace: str) -> bool:
     gate = values["pipelines"].setdefault("gate", {})
     url = public_url(env, "EVAL_HUB_URL", gate.get("url", ""))
     provider = env.get("EVAL_HUB_PROVIDER_ID") or gate.get("providerId", "")
+    # EVAL_HUB_CREATE=true lets make up create the project's own EvalHub
+    # instance and register the provider, so a fresh cluster needs no
+    # manual Eval Hub setup.
+    create = boolean(env, "EVAL_HUB_CREATE", False)
+    if not url and not provider and not create:
+        return False
     if bool(url) != bool(provider):
         raise ValueError("Supply EVAL_HUB_URL and EVAL_HUB_PROVIDER_ID together")
-    if not url:
-        return False
-    if not url.startswith("https://"):
+    if url and not url.startswith("https://"):
         raise ValueError("EVAL_HUB_URL must use HTTPS")
     tenant = env.get("EVAL_HUB_NAMESPACE") or gate.get("namespace") or namespace
     name_for_cluster({"EVAL_HUB_NAMESPACE": tenant}, "EVAL_HUB_NAMESPACE", 63)
@@ -754,6 +767,8 @@ def configure_gate(values: dict, env: dict[str, str], namespace: str) -> bool:
         validate_demo_min_correct(gate.get("demoMinCorrect", DEFAULT_DEMO_MIN_CORRECT)),
         minimum=0,
     )
+    if not url:
+        gate["create"] = True
     gate.update(
         url=url,
         providerId=provider,
