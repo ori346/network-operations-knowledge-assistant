@@ -172,13 +172,13 @@ def test_chat_citations_carry_scores_and_quotes(client):
                             {
                                 "file_id": "5e93c309-5b1a-447d-ac96-13eceb33d5be",
                                 "filename": "ip-transport/bgp-flap-recovery.md",
-                                "score": 0.91,
+                                "score": 4.0,
                                 "text": "Dampen the flapping peer for 30 minutes.",
                             },
                             {
                                 "file_id": "6f04d419-6c2b-558e-bd97-24fdf44e6ecf",
                                 "filename": "ran/gnb#chunk-0003-1a2b3c4d.md",
-                                "score": 0.42,
+                                "score": 1.5,
                                 "text": "cell outage recovery procedure",
                             },
                         ],
@@ -231,9 +231,9 @@ def test_chat_citations_carry_scores_and_quotes(client):
         "6f04d419-6c2b-558e-bd97-24fdf44e6ecf",
     ]
     assert citations[0]["quote"] == "Dampen the flapping peer for 30 minutes."
-    assert citations[0]["score"] == 0.91
+    assert citations[0]["score"] == 0.8
     assert citations[1]["quote"] == "cell outage recovery procedure"
-    assert citations[1]["score"] == 0.42
+    assert citations[1]["score"] == 0.6
     assert citations[1]["filename"] == "ran/gnb.md"
 
 

@@ -5,6 +5,7 @@ pgvector or the embedding model directly.
 """
 
 import json
+import math
 import re
 import time
 from collections.abc import AsyncGenerator
@@ -479,7 +480,7 @@ def extract_citations(response: dict, marker_ids: list[str] | None = None) -> li
                 "file_id": file_id,
                 "filename": name or (annotation or {}).get("filename"),
                 "quote": (annotation or {}).get("quote") or (passage or {}).get("text"),
-                "score": (passage or {}).get("score"),
+                "score": _relevance_score((passage or {}).get("score")),
                 "anchors": [],
                 "cited": False,
             }
@@ -498,7 +499,7 @@ def extract_citations(response: dict, marker_ids: list[str] | None = None) -> li
         document["cited"] = True
     for file_id, annotation in annotated.items():
         document_for(file_id, annotation)
-    for file_id, passage in passages.items():
+    for file_id, _passage in passages.items():
         document_for(file_id, None)
 
     citations = []
@@ -519,6 +520,21 @@ def extract_citations(response: dict, marker_ids: list[str] | None = None) -> li
     # documents in retrieval order.
     citations.sort(key=lambda c: (c["consulted"], c["anchor"] is None, c["anchor"] or 0))
     return citations
+
+
+def _relevance_score(raw_score: object) -> float | None:
+    """Squash OGX's unbounded BM25 scores into the 0..1 relevance scale.
+
+    OGX file_search scores are BM25 (observed 3.6-4.0 on live queries), not
+    the 0..1 similarities the citation schema assumes, so every live score
+    used to be nulled by the downstream 0..1 validation and the UI relevance
+    badge never rendered. ``score / (score + 1)`` is monotone and maps any
+    non-negative score into 0..1. Anything else (strings, negatives, NaN,
+    infinity) carries no relevance meaning and drops out.
+    """
+    if type(raw_score) not in (int, float) or not math.isfinite(raw_score) or raw_score < 0:
+        return None
+    return raw_score / (raw_score + 1)
 
 
 def _annotations_by_file_id(response: dict) -> dict[str, dict]:
@@ -600,7 +616,7 @@ def normalize_chunks(results: list[dict]) -> list[dict]:
             {
                 "content": text,
                 "document_name": _display_filename(result.get("filename")) or result.get("file_id"),
-                "score": result.get("score"),
+                "score": _relevance_score(result.get("score")),
             }
         )
     return normalized
