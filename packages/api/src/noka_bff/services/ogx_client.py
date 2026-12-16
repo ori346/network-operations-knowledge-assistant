@@ -157,7 +157,9 @@ class OgxClient:
         except (OgxUnavailableError, httpx.HTTPError):
             return False
 
-    def _request_body(self, messages: list[dict], vector_store_id: str | None) -> dict:
+    def _request_body(
+        self, messages: list[dict], vector_store_id: str | None, disable_tools: bool = False
+    ) -> dict:
         body: dict = {
             "model": self._settings.ogx_model,
             "input": messages,
@@ -173,7 +175,11 @@ class OgxClient:
             body["text"] = {"verbosity": self._settings.ogx_verbosity}
         if (temperature := getattr(self._settings, "ogx_temperature", None)) is not None:
             body["temperature"] = temperature
-        if vector_store_id:
+        # The tools-disabled degraded retry injects the retrieved passages
+        # directly (see chat_service._tools_disabled_retry): without the
+        # file_search tool the model cannot re-enter the tool-budget
+        # exhaustion loop and must answer from the injected context.
+        if vector_store_id and not disable_tools:
             file_search_tool: dict = {
                 "type": FILE_SEARCH_TOOL_TYPE,
                 "vector_store_ids": [vector_store_id],
@@ -200,7 +206,11 @@ class OgxClient:
         return body
 
     async def stream_chat(
-        self, messages: list[dict], *, include_eval_evidence: bool = False
+        self,
+        messages: list[dict],
+        *,
+        include_eval_evidence: bool = False,
+        disable_tools: bool = False,
     ) -> AsyncGenerator[dict, None]:
         """Yield parsed events from OGX ``/v1/responses``.
 
@@ -216,7 +226,9 @@ class OgxClient:
             raise OgxUnavailableError("OGX vector store is unavailable for evaluation")
         try:
             async with aclosing(
-                self._stream_with_store_retry(messages, vector_store_id, include_eval_evidence)
+                self._stream_with_store_retry(
+                    messages, vector_store_id, include_eval_evidence, disable_tools
+                )
             ) as events:
                 async for event in events:
                     yield event
@@ -226,14 +238,18 @@ class OgxClient:
             raise OgxUnavailableError("OGX returned an invalid response stream") from error
 
     async def _stream_with_store_retry(
-        self, messages: list[dict], vector_store_id: str | None, include_eval_evidence: bool
+        self,
+        messages: list[dict],
+        vector_store_id: str | None,
+        include_eval_evidence: bool,
+        disable_tools: bool,
     ) -> AsyncGenerator[dict, None]:
         can_retry = bool(vector_store_id and not self._settings.ogx_vector_store_id)
         while True:
             async with self._client.stream(
                 "POST",
                 self._responses_url(),
-                json=self._request_body(messages, vector_store_id),
+                json=self._request_body(messages, vector_store_id, disable_tools),
                 headers=self._headers(),
             ) as response:
                 if response.status_code != httpx.codes.NOT_FOUND or not can_retry:
@@ -323,6 +339,30 @@ class OgxClient:
         and re-created by a re-seed): the id is invalidated, re-resolved by
         name, and the search retried once before failing.
         """
+        return normalize_chunks(await self._search_results(query, top_k))
+
+    async def search_passages(self, query: str, top_k: int) -> list[dict]:
+        """Passage-shaped search results: ``{file_id, filename, score, text}``.
+
+        The empty-completion fallback injects these into the prompt (the
+        ``<|file_id|>`` marker lets the model cite each passage) and
+        backfills the citation cards, which have no file_search results to
+        draw on when tools are disabled. Results without a file_id cannot
+        be cited and are dropped.
+        """
+        return [
+            {
+                "file_id": result["file_id"],
+                "filename": _passage_display_filename(result) or result["file_id"],
+                "score": _relevance_score(result.get("score")),
+                "text": _chunk_text(result),
+            }
+            for result in await self._search_results(query, top_k)
+            if result.get("file_id")
+        ]
+
+    async def _search_results(self, query: str, top_k: int) -> list[dict]:
+        """Raw ``/search`` data, with the stale-id 404 re-resolve retry."""
         vector_store_id = await self._required_store_id()
         response = await self._post_search(vector_store_id, query, top_k)
         # An explicitly configured id cannot be re-resolved by name, so a
@@ -333,7 +373,7 @@ class OgxClient:
             response = await self._post_search(vector_store_id, query, top_k)
         if response.status_code != httpx.codes.OK:
             raise OgxUnavailableError(f"OGX responded HTTP {response.status_code}")
-        return normalize_chunks(response.json().get("data", []))
+        return response.json().get("data", [])
 
     async def _required_store_id(self) -> str:
         vector_store_id = await self.resolve_vector_store_id()
@@ -633,6 +673,14 @@ def _display_filename(filename: str | None) -> str | None:
     return f"{match['source']}{match['extension']}"
 
 
+def _chunk_text(result: dict) -> str:
+    """Chunk text from a search result's content parts (file_search_call
+    results use a flat text field; /search results wrap it in content)."""
+    return "".join(
+        part.get("text", "") for part in result.get("content", []) if part.get("type") == "text"
+    )
+
+
 def normalize_chunks(results: list[dict]) -> list[dict]:
     """Normalize OGX vector-store search results to the BFF retrieval schema.
 
@@ -641,12 +689,9 @@ def normalize_chunks(results: list[dict]) -> list[dict]:
     """
     normalized = []
     for result in results:
-        text = "".join(
-            part.get("text", "") for part in result.get("content", []) if part.get("type") == "text"
-        )
         normalized.append(
             {
-                "content": text,
+                "content": _chunk_text(result),
                 "document_name": _display_filename(result.get("filename")) or result.get("file_id"),
                 "score": _relevance_score(result.get("score")),
             }

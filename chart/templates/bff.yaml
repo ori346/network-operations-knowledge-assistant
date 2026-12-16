@@ -95,6 +95,13 @@ spec:
             - name: MIN_RELEVANCE
               value: {{ .Values.bff.minRelevance | quote }}
             {{- end }}
+            {{- /* Degraded retry when a completion ends without visible answer
+                   text (tool-budget exhaustion ramble): "tools_disabled"
+                   re-asks with the tools omitted and the retrieved passages
+                   injected; "" restores the identical-request retry. Named
+                   for the BFF Settings field (same 1:1 env-to-field mapping). */}}
+            - name: EMPTY_COMPLETION_FALLBACK
+              value: {{ .Values.bff.emptyCompletionFallback | quote }}
             {{- /* Empty keeps OGX/vLLM's default reasoning effort; "low"
                    stops the tuned gpt-oss burning its output budget on
                    thinking in the file_search agent loop. */}}

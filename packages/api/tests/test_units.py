@@ -552,6 +552,20 @@ def test_normalize_chunks_falls_back_to_file_id_without_filename():
     assert chunks[0]["document_name"] == "file-9"
 
 
+def test_empty_completion_fallback_accepts_only_known_modes():
+    from noka_bff.config import FALLBACK_MODE_TOOLS_DISABLED, Settings
+    from pydantic import ValidationError
+
+    # A mistyped mode must fail at startup, not silently fall back to the
+    # identical retry (env names/values are the only live config surface).
+    with pytest.raises(ValidationError):
+        Settings(empty_completion_fallback="tools_off")
+    assert Settings().empty_completion_fallback == ""
+    assert Settings(
+        empty_completion_fallback=FALLBACK_MODE_TOOLS_DISABLED
+    ).empty_completion_fallback == (FALLBACK_MODE_TOOLS_DISABLED)
+
+
 def test_session_store_caps_history_and_evicts_oldest():
     store = SessionStore(max_sessions=2, max_messages=3)
     owner = "user-1"

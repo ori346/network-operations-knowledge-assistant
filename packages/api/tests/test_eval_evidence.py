@@ -1,6 +1,7 @@
 """The private evaluator receives only approved same-request passages."""
 
 import json
+import math
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -15,6 +16,7 @@ from noka_bff.services.chat_service import (
     OFF_TOPIC_RAIL,
     OFF_TOPIC_REPLY,
     REFUSAL_REPLY,
+    ChatService,
 )
 from noka_bff.services.guardrails_client import HEALTH_CANARY_TEXT
 from respx import mock
@@ -390,6 +392,203 @@ async def test_guarded_production_empty_answer_degrades_instead_of_refusing():
     from noka_bff.services.chat_service import FALLBACK_REPLY
 
     assert FALLBACK_REPLY in reply.text
+
+
+# ─── Empty-completion fallback (EMPTY_COMPLETION_FALLBACK) ─────────────
+# The tuned model deterministically exhausts its tool budget and rambles to
+# the output-token cap with no final answer (APPENG-7325); the identical
+# retry reproduces the empty completion every time. "tools_disabled" re-asks
+# with the file_search tool omitted and the top retrieved passages injected
+# into the prompt, so the model can only answer from context.
+
+SEARCH_URL = f"{OGX_URL}/v1/vector_stores/store/search"
+SECOND_FILE_ID = "6f04d419-6c2b-558e-bd97-24fdf44e6ecf"
+
+
+def _fallback_search_body() -> dict:
+    return {
+        "data": [
+            {
+                "file_id": CITED_FILE_ID,
+                "filename": "ip-transport/bgp-flap-recovery.md",
+                "score": 4.0,
+                "content": [{"type": "text", "text": PASSAGE}],
+            },
+            {
+                "file_id": SECOND_FILE_ID,
+                "filename": "ran/gnb#chunk-0003-1a2b3c4d.md",
+                "score": 1.5,
+                "content": [{"type": "text", "text": "cell outage recovery procedure"}],
+            },
+        ]
+    }
+
+
+def _degraded_cited_completion() -> str:
+    """A completed stream that answers from the injected passages: a marker
+    citation, no file_search results (the tools were disabled)."""
+    events = [
+        {
+            "type": "response.output_text.delta",
+            "delta": f"Check the BGP peer <|{CITED_FILE_ID}|>.",
+        },
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": ANSWER}],
+                    }
+                ]
+            },
+        },
+    ]
+    return "\n".join(f"data: {json.dumps(event)}" for event in events)
+
+
+def _guarded_app(**fallback_settings) -> "object":
+    app = create_app(
+        Settings(
+            ogx_base_url=OGX_URL,
+            ogx_model="candidate",
+            ogx_vector_store_id="store",
+            guardrails_enabled=True,
+            eval_evidence_enabled=True,
+            **fallback_settings,
+        )
+    )
+    moderation = app.state.guardrails
+    moderation.healthy = AsyncMock(return_value=(True, ""))
+    moderation.moderate_with_rail = AsyncMock(side_effect=lambda value: (value, None))
+    return app
+
+
+@mock
+async def test_tools_disabled_fallback_answers_from_injected_passages(caplog):
+    """The empty first attempt re-asks with tools omitted and the retrieved
+    passages injected; the marker-cited answer renders with a full citation
+    card backfilled from the injected passage, and the trigger is logged."""
+    ChatService.degraded_retries_fired = 0
+    upstream = mock.post(f"{OGX_URL}/v1/responses").mock(
+        side_effect=[
+            Response(200, text=_ogx_completion([], stream_text=False, content=[])),
+            Response(200, text=_degraded_cited_completion()),
+        ]
+    )
+    search = mock.post(SEARCH_URL).mock(return_value=Response(200, json=_fallback_search_body()))
+    app = _guarded_app(empty_completion_fallback="tools_disabled")
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post("/api/chat", json={"message": "BGP"})
+
+    events = parse_sse(reply.text)
+    assert upstream.call_count == 2
+    bodies = [json.loads(call.request.content) for call in upstream.calls]
+    assert bodies[0]["tool_choice"] == {"type": "file_search"}
+    degraded = bodies[1]
+    assert "tools" not in degraded
+    assert "tool_choice" not in degraded
+    assert "max_tool_calls" not in degraded
+    system_content = degraded["input"][0]["content"]
+    assert f"<|{CITED_FILE_ID}|>" in system_content
+    assert "do not call any tools" in system_content
+    assert PASSAGE in system_content
+    assert json.loads(search.calls.last.request.content)["query"] == "BGP"
+    deltas = [e for e in events if e["type"] == "delta"]
+    assert "".join(d["text"] for d in deltas) == "Check the BGP peer [1]."
+    (citations,) = [e["citations"] for e in events if e["type"] == "citations"]
+    assert citations[0]["file_id"] == CITED_FILE_ID
+    assert citations[0]["filename"] == "ip-transport/bgp-flap-recovery.md"
+    assert citations[0]["quote"] == REDACTED_PASSAGE
+    assert citations[0]["score"] == pytest.approx(1 - math.exp(-4.0))
+    assert citations[0]["anchors"] == [1]
+    assert events[-1]["type"] == "done"
+    assert events[-1]["deps"] == {"status": "ok"}
+    assert FALLBACK_REPLY not in reply.text
+    assert "degraded retry #1" in caplog.text
+    assert "mode=tools_disabled" in caplog.text
+
+
+@mock
+async def test_tools_disabled_fallback_still_empty_degrades_production_chat():
+    """The empty→fallback→empty path: the degraded attempt also completes
+    without an answer, so production degrades — never a silent refusal."""
+    empty_completion = _ogx_completion([], stream_text=False, content=[])
+    upstream = mock.post(f"{OGX_URL}/v1/responses").mock(
+        return_value=Response(200, text=empty_completion)
+    )
+    mock.post(SEARCH_URL).mock(return_value=Response(200, json=_fallback_search_body()))
+    app = _guarded_app(empty_completion_fallback="tools_disabled")
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post("/api/chat", json={"message": "BGP"})
+
+    events = parse_sse(reply.text)
+    assert upstream.call_count == 2
+    done = events[-1]
+    assert done["deps"]["status"] == "degraded"
+    assert FALLBACK_REPLY in reply.text
+    assert REFUSAL_REPLY not in reply.text
+
+
+@mock
+async def test_fallback_disarmed_by_search_outage_retries_identically(caplog):
+    """A retrieval outage disarms the fallback: the retry is the identical
+    request (today's behavior) instead of an answer-less degraded one."""
+    upstream = mock.post(f"{OGX_URL}/v1/responses").mock(
+        side_effect=[
+            Response(200, text=_ogx_completion([], stream_text=False, content=[])),
+            Response(200, text=_ogx_cited_completion()),
+        ]
+    )
+    mock.post(SEARCH_URL).mock(return_value=Response(500))
+    app = _guarded_app(empty_completion_fallback="tools_disabled")
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post("/api/chat", json={"message": "BGP"})
+
+    events = parse_sse(reply.text)
+    assert upstream.call_count == 2
+    bodies = [json.loads(call.request.content) for call in upstream.calls]
+    assert bodies[1]["tools"] == bodies[0]["tools"]
+    assert bodies[1]["tool_choice"] == {"type": "file_search"}
+    deltas = [e for e in events if e["type"] == "delta"]
+    assert "".join(d["text"] for d in deltas) == "Check the BGP peer [1]."
+    assert "disarmed" in caplog.text
+    assert FALLBACK_REPLY not in reply.text
+
+
+@mock
+async def test_tools_disabled_fallback_reports_injected_passages_as_eval_evidence():
+    """The degraded completion carries no file_search telemetry; the
+    injected passages become the request's retrieval evidence."""
+    upstream = mock.post(f"{OGX_URL}/v1/responses").mock(
+        side_effect=[
+            Response(200, text=_ogx_completion([], stream_text=False, content=[])),
+            Response(200, text=_degraded_cited_completion()),
+        ]
+    )
+    mock.post(SEARCH_URL).mock(return_value=Response(200, json=_fallback_search_body()))
+    app = _guarded_app(empty_completion_fallback="tools_disabled")
+    request_id = str(uuid4())
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post(
+                "/api/chat",
+                json={"message": "BGP"},
+                headers={EVAL_REQUEST_HEADER: request_id},
+            )
+
+    events = parse_sse(reply.text)
+    assert upstream.call_count == 2
+    assert events[-2] == {
+        "type": "eval_evidence",
+        "request_id": request_id,
+        "retrieved_contexts": [REDACTED_PASSAGE, "cell outage recovery procedure"],
+    }
+    assert events[-1]["eval_status"] == "ok"
 
 
 @pytest.mark.parametrize(
