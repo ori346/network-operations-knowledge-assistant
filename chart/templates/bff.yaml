@@ -86,6 +86,10 @@ spec:
                    thinking in the file_search agent loop (APPENG-7279). */}}
             - name: OGX_REASONING_EFFORT
               value: {{ .Values.bff.ogxReasoningEffort | quote }}
+            {{- /* OpenAI Responses text.verbosity: "high" makes the tuned
+                   model write fuller answers; empty keeps the default. */}}
+            - name: OGX_VERBOSITY
+              value: {{ .Values.bff.ogxVerbosity | quote }}
             {{- if ne (toString .Values.bff.ogxTemperature) "" }}
             - name: OGX_TEMPERATURE
               value: {{ .Values.bff.ogxTemperature | quote }}

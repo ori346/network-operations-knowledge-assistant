@@ -1023,6 +1023,12 @@ def prepare_values(
             env["BFF_REASONING_EFFORT"],
             ("", "low", "medium", "high"),
         )
+    if "BFF_VERBOSITY" in env:
+        values["bff"]["ogxVerbosity"] = choice(
+            "BFF_VERBOSITY",
+            env["BFF_VERBOSITY"],
+            ("", "low", "medium", "high"),
+        )
     if s4_size := _typed(env, "S4_STORAGE_SIZE", STORAGE_QUANTITY):
         values["aws-compatible-storage"]["storage"]["data"]["size"] = s4_size
     if cache_size := _typed(env, "MODEL_CACHE_SIZE", STORAGE_QUANTITY):

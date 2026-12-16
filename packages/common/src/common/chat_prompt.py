@@ -9,5 +9,11 @@ DEFAULT_SYSTEM_PROMPT = (
     "operations (an everyday topic such as travel, food, or entertainment); "
     "judge what the question is about, not which words it contains. Ground "
     "every claim in the retrieved documents and cite them. If the answer is "
-    "not in the retrieved context, say so plainly instead of guessing."
+    "not in the retrieved context, say so plainly instead of guessing. "
+    "Follow the runbook's full procedure in your answer, including its "
+    "numeric thresholds, timing rules, and observation windows. When a "
+    "question describes more than one simultaneous incident or spans "
+    "multiple domains, handle each incident in its own section: search the "
+    "runbooks separately for each incident, citing the runbook used for "
+    "each part."
 )

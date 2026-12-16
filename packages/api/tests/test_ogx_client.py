@@ -21,6 +21,7 @@ def make_settings(**overrides) -> SimpleNamespace:
         ogx_api_key="",
         ogx_max_output_tokens=32768,
         ogx_reasoning_effort="",
+        ogx_verbosity="",
         ogx_temperature=None,
         guardrails_enabled=False,
         model_timeout_seconds=60.0,
@@ -189,6 +190,28 @@ async def test_request_body_reasoning_effort(make_ogx, effort, expected_field):
     ]
     body = json.loads(route.calls.last.request.content)
     assert body.get("reasoning") == expected_field
+
+
+@pytest.mark.parametrize(
+    ("verbosity", "expected_field"),
+    [("", None), ("low", {"verbosity": "low"}), ("high", {"verbosity": "high"})],
+)
+@respx.mock
+async def test_request_body_verbosity(make_ogx, verbosity, expected_field):
+    """The text.verbosity knob is forwarded when set, omitted when empty."""
+    ogx = make_ogx(ogx_verbosity=verbosity)
+    respx.get(VECTOR_STORES_URL).mock(return_value=Response(200, json=store_page("vs-1")))
+    route = respx.post("http://ogx-test:8321/v1/responses").mock(
+        return_value=Response(
+            200, text='data: {"type":"response.output_text.delta","delta":"ok"}\n'
+        )
+    )
+    messages = [{"role": "user", "content": "BGP flap?"}]
+    assert [event async for event in ogx.stream_chat(messages)] == [
+        {"type": "delta", "text": "ok"},
+    ]
+    body = json.loads(route.calls.last.request.content)
+    assert body.get("text") == expected_field
 
 
 @pytest.mark.parametrize(

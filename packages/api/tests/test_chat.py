@@ -400,6 +400,21 @@ def test_chat_system_prompt_carries_off_topic_refusal_instruction(client):
     assert "not in the retrieved context, say so plainly" in content
 
 
+@respx.mock
+def test_chat_system_prompt_carries_procedure_and_multi_incident_instructions(client):
+    # Single-runbook answers keep the full procedure (thresholds, timing,
+    # observation windows); multi-incident questions get one section per
+    # incident with per-part citations — without this the tuned model
+    # answers only the first incident (2026-12-16 multi-hop regression).
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+    client.post("/api/chat", json={"message": "AMF storm and LSP congestion at once?"})
+    content = json.loads(route.calls.last.request.content)["input"][0]["content"]
+    assert "Follow the runbook's full procedure" in content
+    assert "numeric thresholds, timing rules, and observation windows" in content
+    assert "handle each incident in its own section" in content
+    assert "search the runbooks separately for each incident" in content
+
+
 async def test_chat_emits_keepalive_pings_during_generation_gaps(monkeypatch):
     # Idle SSE streams get killed by intermediaries (~30s router default,
     # ~60s VPN); pings must keep flowing while the model works.

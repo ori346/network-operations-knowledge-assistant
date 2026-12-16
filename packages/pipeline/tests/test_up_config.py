@@ -392,6 +392,7 @@ UI_ROUTE_ENABLED=false
 UI_ROUTE_TIMEOUT=30m
 BFF_MODEL_TIMEOUT_SECONDS=1200
 BFF_REASONING_EFFORT=low
+BFF_VERBOSITY=high
 SERVING_MAX_MODEL_LEN=16384
 SERVING_GPU_MEMORY_UTILIZATION=0.85
 SERVING_TEMPERATURE=0.2
@@ -408,6 +409,7 @@ TEACHER_CACHE_SIZE=120Gi
     assert values["ui"]["route"]["timeout"] == "30m"
     assert values["bff"]["modelTimeoutSeconds"] == "1200"
     assert values["bff"]["ogxReasoningEffort"] == "low"
+    assert values["bff"]["ogxVerbosity"] == "high"
     assert values["bff"]["ogxTemperature"] == "0.2"
     assert values["serving"]["promotedMaxModelLen"] == 16384
     assert values["ogx-ai"]["models"]["noka-llm"]["maxTokens"] == 16384
@@ -430,6 +432,8 @@ TEACHER_CACHE_SIZE=120Gi
         resolve_env(tmp_path, "SERVING_GPU_MEMORY_UTILIZATION=1.5\n")
     with pytest.raises(ValueError, match="BFF_REASONING_EFFORT"):
         resolve_env(tmp_path, "BFF_REASONING_EFFORT=extreme\n")
+    with pytest.raises(ValueError, match="BFF_VERBOSITY"):
+        resolve_env(tmp_path, "BFF_VERBOSITY=extreme\n")
     with pytest.raises(ValueError, match="UI_ROUTE_TIMEOUT"):
         resolve_env(tmp_path, "UI_ROUTE_TIMEOUT=forever\n")
     with pytest.raises(ValueError, match="S4_STORAGE_SIZE"):
