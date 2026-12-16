@@ -46,4 +46,25 @@ describe("Citations", () => {
     const { container } = render(<Citations citations={[]} />)
     expect(container).toBeEmptyDOMElement()
   })
+
+  it("renders consulted files in a hedged group without citation numbers", () => {
+    const mixed: Citation[] = [
+      { file_id: "file-a", filename: "amf-registration.md", quote: "quote A", score: 0.9 },
+      {
+        file_id: "file-b",
+        filename: "mpls-lsp-congestion.md",
+        quote: "quote B",
+        score: 0.8,
+        consulted: true,
+      },
+    ]
+    const { container } = render(<Citations citations={mixed} />)
+
+    // Only the cited file takes a number; the consulted file renders under
+    // the hedged heading with a "may relate" badge instead.
+    expect(citationIndexes(container)).toEqual(["1"])
+    expect(screen.getByText("Sources that may also relate")).toBeInTheDocument()
+    expect(screen.getByText("may relate")).toBeInTheDocument()
+    expect(screen.getByText("mpls-lsp-congestion.md")).toBeInTheDocument()
+  })
 })

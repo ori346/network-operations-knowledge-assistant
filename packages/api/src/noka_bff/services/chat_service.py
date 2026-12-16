@@ -464,7 +464,26 @@ def _safe_citation(citation: dict) -> dict:
     anchor = citation.get("anchor")
     if type(anchor) is not int or anchor < 1:
         anchor = None
-    return {"file_id": file_id, **text_fields, "score": score, "anchor": anchor}
+    # All [n] anchors stamped for the document's chunks bind to its card.
+    raw_anchors = citation.get("anchors")
+    anchors = (
+        sorted({a for a in raw_anchors if type(a) is int and a >= 1})
+        if isinstance(raw_anchors, list)
+        else []
+    )
+    if anchor is not None and anchor not in anchors:
+        anchors = sorted(set(anchors) | {anchor})
+    # The hedged "may also relate" flag survives sanitization: the UI needs
+    # it to keep un-cited retrieved files out of the numbered card list.
+    consulted = bool(citation.get("consulted"))
+    return {
+        "file_id": file_id,
+        **text_fields,
+        "score": score,
+        "anchor": anchor,
+        "anchors": anchors,
+        "consulted": consulted,
+    }
 
 
 def _utf8_size(value: str) -> int:

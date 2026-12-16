@@ -333,6 +333,8 @@ def test_chat_keeps_upstream_citation_id_in_approved_reply():
             "quote": "Use the flap runbook.",
             "score": None,
             "anchor": None,
+            "anchors": [],
+            "consulted": False,
         }
     ]
     assert history[-1]["citations"] == approved
