@@ -102,6 +102,30 @@ describe("reindexCitationAnchors", () => {
     ]
     expect(reindexCitationAnchors("See [1] and [2].", citations)).toBe("See [1]† and [1].")
   })
+
+  it("binds every chunk anchor of a document to its single card", () => {
+    // One card per source runbook: several [n] anchors stamped for chunks
+    // of the same document all resolve to that card's number.
+    const citations: Citation[] = [
+      {
+        file_id: "file-a2",
+        filename: "core/amf-registration-storm.md",
+        quote: "amf passage",
+        score: 0.9,
+        anchor: 1,
+        anchors: [1, 2, 3],
+      },
+      {
+        file_id: "file-b1",
+        filename: "ip-transport/mpls-lsp-congestion.md",
+        quote: "lsp passage",
+        score: 0.8,
+        anchor: 4,
+        anchors: [4],
+      },
+    ]
+    expect(reindexCitationAnchors("See [2] then [4].", citations)).toBe("See [1] then [2].")
+  })
 })
 
 describe("uniqueCitations", () => {

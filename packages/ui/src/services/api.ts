@@ -18,6 +18,18 @@ export interface Citation {
   score: number | null
   /** Inline `[n]` anchor the BFF stamped for this file, when known. */
   anchor?: number | null
+  /**
+   * Every inline `[n]` anchor stamped for this document's chunks — one
+   * card per source runbook carries all of them. Falls back to
+   * `[anchor]` for older payloads.
+   */
+  anchors?: number[] | null
+  /**
+   * True when the file was retrieved but the model never cited it: the
+   * answer may draw on it, but it is not an asserted source. Rendered as
+   * "may also relate" instead of a numbered citation.
+   */
+  consulted?: boolean
 }
 
 export interface SessionSummary {

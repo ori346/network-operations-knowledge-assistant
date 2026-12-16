@@ -55,7 +55,9 @@ DEAD_MARKER_PATTERN = re.compile(r"<\|[A-Za-z0-9]{18,32}\|?")
 # Seeder-stamped filenames carry a chunk suffix
 # ("ran/gnb#chunk-0003-1a2b3c4d.md") — strip it so users see the source
 # runbook name. Mirrors bootstrap.docling_parse.chunk_filename.
-CHUNK_FILENAME_PATTERN = re.compile(r"^(?P<source>.+)#chunk-\d{4}-[0-9a-f]{8}(?P<extension>\.\w+)$")
+CHUNK_FILENAME_PATTERN = re.compile(
+    r"^(?P<source>.+?)[#_]chunk-\d{4}-[0-9a-f]{8}(?P<extension>\.\w+)$"
+)
 
 
 class OgxUnavailableError(Exception):
@@ -448,23 +450,80 @@ def _retrieved_contexts(completion: dict) -> list[str]:
 
 
 def extract_citations(response: dict, marker_ids: list[str] | None = None) -> list[dict]:
-    """Pull file_citation annotations out of a completed Responses payload.
+    """One citation per source document, from a completed Responses payload.
 
-    Annotations mark what the model cited but usually omit the passage
-    quote and always omit the relevance score; both live on the
-    ``file_search_call.results`` entries (requested via ``include``),
-    keyed by the same per-chunk file_id, and are merged in when present.
-    ``marker_ids`` — the ``<|uuid|>`` markers in ``[n]`` anchor order —
-    reorders the citations so card numbering matches the inline anchors
-    whenever the ids line up. Each citation also carries the ``anchor``
-    number the BFF stamped for its file_id (``None`` for unanchored
-    annotations), so the UI can tell "no card for this anchor" apart from
-    a shifted anchor instead of re-binding it to the next card.
+    Chunks of the same runbook collapse into a single card: the first
+    chunk seen (search results are score-ordered) supplies the evidence
+    quote and relevance score, and every inline ``[n]`` anchor the BFF
+    stamped for any of the document's chunks binds to that card through
+    ``anchors`` (``anchor`` keeps the first of them for older clients).
+    ``marker_ids`` are the ``<|uuid|>`` markers in anchor order; an
+    annotation or a marker makes the document *cited*. A merely
+    retrieved document is hedged (``consulted: True``) — the answer may
+    draw on it, but a single file may equally be the only one that
+    mattered. Nothing retrieved is dropped: every document appears
+    exactly once, cited or hedged.
     """
     passages = _passages_by_file_id(response)
     marker_order = {file_id: index for index, file_id in enumerate(marker_ids or [])}
-    citations: list[dict] = []
-    seen: set[tuple[str, str]] = set()
+    annotated = _annotations_by_file_id(response)
+    documents: dict[str, dict] = {}
+
+    def document_for(file_id: str, annotation: dict | None = None) -> dict:
+        passage = passages.get(file_id)
+        name = _passage_display_filename(passage) if passage else None
+        key = name or (annotation or {}).get("filename") or file_id
+        document = documents.get(key)
+        if document is None:
+            document = {
+                "file_id": file_id,
+                "filename": name or (annotation or {}).get("filename"),
+                "quote": (annotation or {}).get("quote") or (passage or {}).get("text"),
+                "score": (passage or {}).get("score"),
+                "anchors": [],
+                "cited": False,
+            }
+            documents[key] = document
+        if annotation is not None:
+            document["cited"] = True
+            if not document["quote"] and annotation.get("quote"):
+                document["quote"] = annotation["quote"]
+        return document
+
+    # Marker-stamped chunks first: the earliest [n] anchor seeds each
+    # document, so the card's evidence is the chunk the model cited first.
+    for file_id in marker_order:
+        document = document_for(file_id, annotated.get(file_id))
+        document["anchors"].append(marker_order[file_id] + 1)
+        document["cited"] = True
+    for file_id, annotation in annotated.items():
+        document_for(file_id, annotation)
+    for file_id, passage in passages.items():
+        document_for(file_id, None)
+
+    citations = []
+    for document in documents.values():
+        anchors = sorted(set(document["anchors"]))
+        citations.append(
+            {
+                "file_id": document["file_id"],
+                "filename": document["filename"],
+                "quote": document["quote"],
+                "score": document["score"],
+                "anchor": anchors[0] if anchors else None,
+                "anchors": anchors,
+                "consulted": not document["cited"],
+            }
+        )
+    # Cited documents first (anchored ones in anchor order), then hedged
+    # documents in retrieval order.
+    citations.sort(key=lambda c: (c["consulted"], c["anchor"] is None, c["anchor"] or 0))
+    return citations
+
+
+def _annotations_by_file_id(response: dict) -> dict[str, dict]:
+    """First file_citation annotation per chunk file_id, in output order."""
+    annotated: dict[str, dict] = {}
     for item in response.get("output", []):
         if item.get("type") != "message":
             continue
@@ -473,24 +532,8 @@ def extract_citations(response: dict, marker_ids: list[str] | None = None) -> li
                 if annotation.get("type") != "file_citation":
                     continue
                 citation = _citation_from_annotation(annotation)
-                _merge_passage(citation, passages.get(citation["file_id"]))
-                key = (citation["file_id"], citation.get("quote") or "")
-                if key in seen:
-                    continue
-                seen.add(key)
-                # 1-based anchor the BFF stamped for this file in the answer
-                # text; None when the annotation never got a marker.
-                citation["anchor"] = (
-                    marker_order[citation["file_id"]] + 1
-                    if citation["file_id"] in marker_order
-                    else None
-                )
-                citations.append(citation)
-    if marker_ids:
-        citations.sort(
-            key=lambda citation: marker_order.get(citation["file_id"], len(marker_order))
-        )
-    return citations
+                annotated.setdefault(citation["file_id"], citation)
+    return annotated
 
 
 def _passages_by_file_id(response: dict) -> dict[str, dict]:
@@ -506,13 +549,17 @@ def _passages_by_file_id(response: dict) -> dict[str, dict]:
     return passages
 
 
-def _merge_passage(citation: dict, passage: dict | None) -> None:
-    """Fill citation gaps (quote, score, filename) from the search result."""
-    if not passage:
-        return
-    citation["filename"] = citation["filename"] or _display_filename(passage.get("filename"))
-    citation["quote"] = citation["quote"] or passage.get("text")
-    citation["score"] = passage.get("score")
+def _passage_display_filename(passage: dict) -> str | None:
+    """Prefer the runbook source path; fall back to the chunk filename.
+
+    OGX puts a document UUID on the result's top-level ``filename``; the
+    human-readable source path lives in ``attributes.source`` (the seeder
+    records it per chunk) with the chunk filename as a second choice.
+    """
+    attributes = passage.get("attributes") or {}
+    return _display_filename(
+        attributes.get("source") or attributes.get("filename") or passage.get("filename")
+    )
 
 
 def _citation_from_annotation(annotation: dict) -> dict:

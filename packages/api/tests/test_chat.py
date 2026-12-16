@@ -38,7 +38,7 @@ OGX_SSE_BODY = "\n".join(
                                         {
                                             "type": "file_citation",
                                             "file_citation": {
-                                                "file_id": "file-1",
+                                                "file_id": "5e93c309-5b1a-447d-ac96-13eceb33d5be",
                                                 "quote": "flap dampening thresholds",
                                             },
                                         }
@@ -126,7 +126,7 @@ def test_chat_streams_deltas_citations_and_done(client):
         "Check the BGP flap runbook.[1] Use metric < 10. Keep <|example|>."
     )
     citations = [e for e in events if e["type"] == "citations"]
-    assert citations[0]["citations"][0]["file_id"] == "file-1"
+    assert citations[0]["citations"][0]["file_id"] == "5e93c309-5b1a-447d-ac96-13eceb33d5be"
     done = events[-1]
     assert done["type"] == "done"
     assert done["model"] == "test-model"
@@ -254,11 +254,13 @@ def test_chat_persists_citations_on_the_assistant_message(client):
     # and no marker-stamped anchors).
     assert messages[1]["citations"] == [
         {
-            "file_id": "file-1",
+            "file_id": "5e93c309-5b1a-447d-ac96-13eceb33d5be",
             "filename": None,
             "quote": "flap dampening thresholds",
             "score": None,
-            "anchor": None,
+            "anchor": 1,
+            "anchors": [1],
+            "consulted": False,
         }
     ]
 

@@ -47,13 +47,23 @@ COMPLETED_RESPONSE = {
 def test_extract_citations_dedupes_and_ignores_other_annotation_types():
     citations = extract_citations(COMPLETED_RESPONSE)
     assert citations == [
-        {"file_id": "file-1", "filename": None, "quote": "quote A", "score": None, "anchor": None},
+        {
+            "file_id": "file-1",
+            "filename": None,
+            "quote": "quote A",
+            "score": None,
+            "anchor": None,
+            "anchors": [],
+            "consulted": False,
+        },
         {
             "file_id": "file-2",
             "filename": "bgp-flap-runbook.md",
             "quote": None,
             "score": None,
             "anchor": None,
+            "anchors": [],
+            "consulted": False,
         },
     ]
 
@@ -102,12 +112,16 @@ def test_extract_citations_merges_scores_and_quotes_from_file_search_results():
             "quote": "cell outage recovery procedure",
             "score": 0.87,
             "anchor": None,
+            "anchors": [],
+            "consulted": False,
         }
     ]
 
 
-def test_extract_citations_prefers_annotation_quote_and_filename_over_passage():
-    # The annotation's own quote/filename win; the passage fills only gaps.
+def test_extract_citations_prefers_annotation_quote_and_canonical_document_name():
+    # The annotation's quote is the model's own evidence and wins; the
+    # document name comes from the passage (the seeder's canonical source
+    # path), which stays stable across the document's chunks.
     response = {
         "output": [
             {
@@ -145,7 +159,7 @@ def test_extract_citations_prefers_annotation_quote_and_filename_over_passage():
     citations = extract_citations(response)
 
     assert citations[0]["quote"] == "annotation quote"
-    assert citations[0]["filename"] == "ran/gnb.md"
+    assert citations[0]["filename"] == "ip-transport/bgp-flap-recovery.md"
     assert citations[0]["score"] == 0.5
 
 
@@ -182,6 +196,165 @@ def test_extract_citations_falls_back_to_annotation_file_id():
     assert [citation["file_id"] for citation in citations] == ["file-a", "file-b"]
 
 
+def test_extract_citations_adds_uncited_retrieved_files():
+    # The annotation layer emits one file_citation for the top chunk even
+    # when several runbooks grounded the answer; the other retrieved files
+    # become citation cards from their best search result.
+    response = {
+        "output": [
+            {
+                "type": "file_search_call",
+                "results": [
+                    {
+                        "file_id": "file-1",
+                        "filename": "core/amf#chunk-0001-1a2b3c4d.md",
+                        "score": 0.9,
+                        "text": "amf storm passage",
+                        "attributes": {
+                            "source": "core/amf-registration-storm.md",
+                            "filename": "core_amf-registration-storm_chunk-0001-1a2b3c4d.md",
+                        },
+                    },
+                    {
+                        "file_id": "file-2",
+                        "filename": "6f2d5b0e-1111-2222-3333-444455556666",
+                        "score": 0.8,
+                        "text": "lsp congestion passage",
+                        "attributes": {
+                            "source": "ip-transport/mpls-lsp-congestion.md",
+                            "filename": "ip-transport_mpls-lsp-congestion_chunk-0002-5e6f7a8b.md",
+                        },
+                    },
+                    {
+                        # Second chunk of the SAME document: one card per
+                        # document, so this one must not produce a card.
+                        "file_id": "file-2b",
+                        "filename": "7a3e6c1f-1111-2222-3333-444455556666",
+                        "score": 0.7,
+                        "text": "lsp rebalancing passage",
+                        "attributes": {
+                            "source": "ip-transport/mpls-lsp-congestion.md",
+                            "filename": "ip-transport_mpls-lsp-congestion_chunk-0005-9a8b7c6d.md",
+                        },
+                    },
+                    {
+                        # Chunk of the ANNOTATION's document: also deduped.
+                        "file_id": "file-1b",
+                        "filename": "8b4f7d2a-1111-2222-3333-444455556666",
+                        "score": 0.6,
+                        "text": "amf throttling passage",
+                        "attributes": {
+                            "source": "core/amf-registration-storm.md",
+                            "filename": "core_amf-registration-storm_chunk-0006-1b2c3d4e.md",
+                        },
+                    },
+                ],
+            },
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [
+                            {"type": "file_citation", "file_id": "file-1"}
+                        ],
+                    }
+                ],
+            },
+        ]
+    }
+
+    citations = extract_citations(response)
+
+    assert [citation["file_id"] for citation in citations] == ["file-1", "file-2"]
+    cited, hedged = citations[0], citations[1]
+    # The annotated document is cited; its extra chunk did not add a card.
+    assert cited["filename"] == "core/amf-registration-storm.md"
+    assert cited["consulted"] is False
+    assert cited["anchors"] == []
+    # attributes.source wins over the UUID top-level filename.
+    assert hedged["filename"] == "ip-transport/mpls-lsp-congestion.md"
+    assert hedged["quote"] == "lsp congestion passage"
+    assert hedged["score"] == 0.8
+    assert hedged["anchor"] is None
+    # No marker stamped it: present it as possibly relevant, not asserted.
+    assert hedged["consulted"] is True
+
+
+def test_extract_citations_anchors_marker_stamped_retrieved_file():
+    # A marker-stamped file that never got an annotation keeps the anchor
+    # the BFF stamped in the answer text, so inline [n] and cards line up;
+    # the model cited it explicitly, so it is not hedged.
+    response = {
+        "output": [
+            {
+                "type": "file_search_call",
+                "results": [
+                    {"file_id": "file-1", "filename": "core/amf.md", "score": 0.9, "text": "a"},
+                    {"file_id": "file-2", "filename": "ip-transport/mpls.md", "score": 0.8, "text": "b"},
+                ],
+            },
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [
+                            {"type": "file_citation", "file_citation": {"file_id": "file-1"}}
+                        ],
+                    }
+                ],
+            },
+        ]
+    }
+
+    citations = extract_citations(response, marker_ids=["file-1", "file-2"])
+
+    assert [citation["file_id"] for citation in citations] == ["file-1", "file-2"]
+    assert [citation["anchor"] for citation in citations] == [1, 2]
+    assert [citation["anchors"] for citation in citations] == [[1], [2]]
+    assert [citation["consulted"] for citation in citations] == [False, False]
+
+
+def test_extract_citations_collapses_chunk_markers_into_one_card():
+    # Several chunks of one runbook collapse into a single card that
+    # carries every [n] anchor stamped for them; the first stamped chunk
+    # seeds the evidence quote.
+    response = {
+        "output": [
+            {
+                "type": "file_search_call",
+                "results": [
+                    {
+                        "file_id": "file-a1",
+                        "filename": "core_amf#chunk-0002-1a2b3c4d.md",
+                        "score": 0.9,
+                        "text": "first amf passage",
+                    },
+                    {
+                        "file_id": "file-a2",
+                        "filename": "core_amf#chunk-0005-5e6f7a8b.md",
+                        "score": 0.8,
+                        "text": "second amf passage",
+                    },
+                ],
+            },
+            {"type": "message", "content": [{"type": "output_text", "annotations": []}]},
+        ]
+    }
+
+    citations = extract_citations(response, marker_ids=["file-a2", "file-a1"])
+
+    assert len(citations) == 1
+    card = citations[0]
+    assert card["file_id"] == "file-a2"
+    assert card["filename"] == "core_amf.md"
+    assert card["quote"] == "second amf passage"
+    assert card["anchors"] == [1, 2]
+    assert card["anchor"] == 1
+    assert card["consulted"] is False
+
+
 def test_extract_citations_orders_by_marker_ids_when_they_match():
     # Citations whose file_id matches a [n] anchor marker come first, in
     # marker order, so card numbering matches the inline anchors.
@@ -207,6 +380,7 @@ def test_extract_citations_orders_by_marker_ids_when_they_match():
 
     assert [citation["file_id"] for citation in citations] == ["file-3", "file-1", "file-2"]
     assert [citation["anchor"] for citation in citations] == [1, 2, None]
+    assert [citation["anchors"] for citation in citations] == [[1], [2], []]
 
 
 def test_normalize_chunks_strips_chunk_suffix_from_document_name():
@@ -273,12 +447,12 @@ def test_citation_schema_carries_relevance_score():
     assert Citation.model_validate(citation.model_dump()).score == 0.87
 
 
-def test_extract_citations_stamp_anchors_and_skip_unannotated_marker_files():
+def test_extract_citations_marker_files_keep_their_own_anchor():
     # Regression (APPENG-7268): file-a got anchor [1] in the answer text but
     # has no file_citation annotation; file-b is anchor [2] and annotated.
-    # The surviving citation must carry its true anchor (2) — not inherit
-    # position 1 — so the UI leaves [1] unbound instead of shifting it onto
-    # file-b's card.
+    # Every [n] binds to its own document's card — file-a gets a card
+    # carrying anchor 1, file-b carries anchor 2 — so no anchor shifts onto
+    # another document's card (the original misattribution).
     response = {
         "output": [
             {
@@ -297,8 +471,8 @@ def test_extract_citations_stamp_anchors_and_skip_unannotated_marker_files():
 
     citations = extract_citations(response, marker_ids=["file-a", "file-b"])
 
-    assert [citation["file_id"] for citation in citations] == ["file-b"]
-    assert citations[0]["anchor"] == 2
+    assert [citation["file_id"] for citation in citations] == ["file-a", "file-b"]
+    assert [citation["anchor"] for citation in citations] == [1, 2]
 
 
 def test_extract_citations_marks_unmatched_annotations_anchorless():
@@ -342,6 +516,22 @@ def test_safe_citation_preserves_stamped_anchor():
     assert _safe_citation({"file_id": "file-b", "quote": "q"})["anchor"] is None
     assert _safe_citation({"file_id": "file-b", "quote": "q", "anchor": "2"})["anchor"] is None
     assert _safe_citation({"file_id": "file-b", "quote": "q", "anchor": 0})["anchor"] is None
+
+    # The hedged may-relate flag survives sanitization.
+    assert _safe_citation({"file_id": "file-b", "quote": "q", "consulted": True})[
+        "consulted"
+    ] is True
+    assert _safe_citation({"file_id": "file-b", "quote": "q"})["consulted"] is False
+
+    # Every anchor stamped for the document's chunks survives sanitization;
+    # a bare anchor is absorbed into the list.
+    assert _safe_citation(
+        {"file_id": "file-b", "quote": "q", "anchor": 2, "anchors": [2, 5]}
+    )["anchors"] == [2, 5]
+    assert _safe_citation({"file_id": "file-b", "quote": "q", "anchor": 3})[
+        "anchors"
+    ] == [3]
+    assert _safe_citation({"file_id": "file-b", "quote": "q"})["anchors"] == []
 
 
 def test_citation_schema_defaults_anchor_to_none():

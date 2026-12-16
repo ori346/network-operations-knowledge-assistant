@@ -47,7 +47,9 @@ export function uniqueCitations(citations: Citation[]): Citation[] {
  * the citation list (the BFF sorts citations into anchor order).
  */
 export function reindexCitationAnchors(content: string, citations: Citation[]): string {
-  const unique = uniqueCitations(citations)
+  // Only cited cards take numbers; "may also relate" cards must not shift
+  // the numbering inline [n] anchors bind to.
+  const unique = uniqueCitations(citations.filter((citation) => !citation.consulted))
   if (unique.length === 0) return content
 
   const firstCardByFile = new Map<string, number>()
@@ -56,8 +58,14 @@ export function reindexCitationAnchors(content: string, citations: Citation[]): 
     if (!firstCardByFile.has(citation.file_id)) {
       firstCardByFile.set(citation.file_id, index + 1)
     }
-    if (citation.anchor != null && !firstCardByAnchor.has(citation.anchor)) {
-      firstCardByAnchor.set(citation.anchor, index + 1)
+    // One card per source runbook: every anchor stamped for any of its
+    // chunks binds to that card (older payloads carry a single anchor).
+    const anchors =
+      citation.anchors?.length ? citation.anchors : citation.anchor != null ? [citation.anchor] : []
+    for (const anchor of anchors) {
+      if (!firstCardByAnchor.has(anchor)) {
+        firstCardByAnchor.set(anchor, index + 1)
+      }
     }
   })
 
@@ -67,7 +75,9 @@ export function reindexCitationAnchors(content: string, citations: Citation[]): 
   // markers untouched. Legacy stored sessions omit the field entirely and
   // keep the positional fallback.
   const fileOrder = [...firstCardByFile.keys()]
-  const useAnchors = unique.some((citation) => citation.anchor !== undefined)
+  const useAnchors = unique.some(
+    (citation) => citation.anchor !== undefined || citation.anchors !== undefined
+  )
   return content.replace(ANCHOR_PATTERN, (anchor, digits: string) => {
     const fileIndex = Number(digits)
     if (useAnchors) {
