@@ -83,8 +83,10 @@ def test_extract_citations_merges_scores_and_quotes_from_file_search_results():
                 "results": [
                     {
                         "file_id": "file-1",
-                        "filename": "ran/gnb#chunk-0003-1a2b3c4d.md",
-                        "score": 0.87,
+                        # Live-sampled chunk shape: "_" separator, no
+                        # attributes.source to fall back to.
+                        "filename": "escalation_bts-failure-escalation-criteria_chunk-0002-ce8ccd92.md",
+                        "score": 4.0,
                         "text": "cell outage recovery procedure",
                     }
                 ],
@@ -108,14 +110,68 @@ def test_extract_citations_merges_scores_and_quotes_from_file_search_results():
     assert citations == [
         {
             "file_id": "file-1",
-            "filename": "ran/gnb.md",
+            "filename": "escalation_bts-failure-escalation-criteria.md",
             "quote": "cell outage recovery procedure",
-            "score": 0.87,
+            "score": 0.8,
             "anchor": None,
             "anchors": [],
             "consulted": False,
         }
     ]
+
+
+def test_extract_citations_normalizes_bm25_scores_to_relevance():
+    # APPENG-7317: OGX file_search scores are unbounded BM25 (observed
+    # 3.6-4.0 on live queries), not 0..1 similarities. score/(score+1)
+    # squashes them into the 0..1 relevance scale the UI badge and
+    # _safe_citation assume; scores that carry no relevance meaning
+    # (strings, negatives, NaN) drop out instead of failing validation.
+    response = {
+        "output": [
+            {
+                "type": "file_search_call",
+                "results": [
+                    # Live-sampled chunk shape: canonical source path in
+                    # attributes, chunk filename with the "_" separator.
+                    {
+                        "file_id": "file-1",
+                        "filename": "3f2d1c50-8a1b-4c9e-9d2f-7e6b5a4c3d21",
+                        "score": 3.6,
+                        "text": "triage passage",
+                        "attributes": {"source": "escalation/bts-failure-escalation-criteria.md"},
+                    },
+                    {
+                        "file_id": "file-2",
+                        "filename": "core/amf.md",
+                        "score": "high",
+                        "text": "amf passage",
+                    },
+                    {
+                        "file_id": "file-3",
+                        "filename": "core/lsp.md",
+                        "score": -1.2,
+                        "text": "lsp passage",
+                    },
+                    {
+                        "file_id": "file-4",
+                        "filename": "ran/oru.md",
+                        "score": float("nan"),
+                        "text": "oru passage",
+                    },
+                ],
+            }
+        ]
+    }
+
+    citations = extract_citations(response)
+
+    by_file = {citation["file_id"]: citation for citation in citations}
+    assert by_file["file-1"]["score"] == 3.6 / 4.6
+    assert by_file["file-2"]["score"] is None
+    assert by_file["file-3"]["score"] is None
+    assert by_file["file-4"]["score"] is None
+    # attributes.source wins over the top-level chunk UUID filename.
+    assert by_file["file-1"]["filename"] == "escalation/bts-failure-escalation-criteria.md"
 
 
 def test_extract_citations_prefers_annotation_quote_and_canonical_document_name():
@@ -130,7 +186,7 @@ def test_extract_citations_prefers_annotation_quote_and_canonical_document_name(
                     {
                         "file_id": "file-1",
                         "filename": "ip-transport/bgp-flap-recovery.md",
-                        "score": 0.5,
+                        "score": 3.0,
                         "text": "passage text",
                     }
                 ],
@@ -160,7 +216,7 @@ def test_extract_citations_prefers_annotation_quote_and_canonical_document_name(
 
     assert citations[0]["quote"] == "annotation quote"
     assert citations[0]["filename"] == "ip-transport/bgp-flap-recovery.md"
-    assert citations[0]["score"] == 0.5
+    assert citations[0]["score"] == 0.75
 
 
 def test_extract_citations_falls_back_to_annotation_file_id():
@@ -208,7 +264,7 @@ def test_extract_citations_adds_uncited_retrieved_files():
                     {
                         "file_id": "file-1",
                         "filename": "core/amf#chunk-0001-1a2b3c4d.md",
-                        "score": 0.9,
+                        "score": 4.0,
                         "text": "amf storm passage",
                         "attributes": {
                             "source": "core/amf-registration-storm.md",
@@ -218,7 +274,7 @@ def test_extract_citations_adds_uncited_retrieved_files():
                     {
                         "file_id": "file-2",
                         "filename": "6f2d5b0e-1111-2222-3333-444455556666",
-                        "score": 0.8,
+                        "score": 3.0,
                         "text": "lsp congestion passage",
                         "attributes": {
                             "source": "ip-transport/mpls-lsp-congestion.md",
@@ -230,7 +286,7 @@ def test_extract_citations_adds_uncited_retrieved_files():
                         # document, so this one must not produce a card.
                         "file_id": "file-2b",
                         "filename": "7a3e6c1f-1111-2222-3333-444455556666",
-                        "score": 0.7,
+                        "score": 2.0,
                         "text": "lsp rebalancing passage",
                         "attributes": {
                             "source": "ip-transport/mpls-lsp-congestion.md",
@@ -241,7 +297,7 @@ def test_extract_citations_adds_uncited_retrieved_files():
                         # Chunk of the ANNOTATION's document: also deduped.
                         "file_id": "file-1b",
                         "filename": "8b4f7d2a-1111-2222-3333-444455556666",
-                        "score": 0.6,
+                        "score": 1.5,
                         "text": "amf throttling passage",
                         "attributes": {
                             "source": "core/amf-registration-storm.md",
@@ -255,9 +311,7 @@ def test_extract_citations_adds_uncited_retrieved_files():
                 "content": [
                     {
                         "type": "output_text",
-                        "annotations": [
-                            {"type": "file_citation", "file_id": "file-1"}
-                        ],
+                        "annotations": [{"type": "file_citation", "file_id": "file-1"}],
                     }
                 ],
             },
@@ -275,7 +329,7 @@ def test_extract_citations_adds_uncited_retrieved_files():
     # attributes.source wins over the UUID top-level filename.
     assert hedged["filename"] == "ip-transport/mpls-lsp-congestion.md"
     assert hedged["quote"] == "lsp congestion passage"
-    assert hedged["score"] == 0.8
+    assert hedged["score"] == 0.75
     assert hedged["anchor"] is None
     # No marker stamped it: present it as possibly relevant, not asserted.
     assert hedged["consulted"] is True
@@ -291,7 +345,12 @@ def test_extract_citations_anchors_marker_stamped_retrieved_file():
                 "type": "file_search_call",
                 "results": [
                     {"file_id": "file-1", "filename": "core/amf.md", "score": 0.9, "text": "a"},
-                    {"file_id": "file-2", "filename": "ip-transport/mpls.md", "score": 0.8, "text": "b"},
+                    {
+                        "file_id": "file-2",
+                        "filename": "ip-transport/mpls.md",
+                        "score": 0.8,
+                        "text": "b",
+                    },
                 ],
             },
             {
@@ -518,20 +577,24 @@ def test_safe_citation_preserves_stamped_anchor():
     assert _safe_citation({"file_id": "file-b", "quote": "q", "anchor": 0})["anchor"] is None
 
     # The hedged may-relate flag survives sanitization.
-    assert _safe_citation({"file_id": "file-b", "quote": "q", "consulted": True})[
-        "consulted"
-    ] is True
+    assert (
+        _safe_citation({"file_id": "file-b", "quote": "q", "consulted": True})["consulted"] is True
+    )
     assert _safe_citation({"file_id": "file-b", "quote": "q"})["consulted"] is False
 
     # Every anchor stamped for the document's chunks survives sanitization;
     # a bare anchor is absorbed into the list.
-    assert _safe_citation(
-        {"file_id": "file-b", "quote": "q", "anchor": 2, "anchors": [2, 5]}
-    )["anchors"] == [2, 5]
-    assert _safe_citation({"file_id": "file-b", "quote": "q", "anchor": 3})[
+    assert _safe_citation({"file_id": "file-b", "quote": "q", "anchor": 2, "anchors": [2, 5]})[
         "anchors"
-    ] == [3]
+    ] == [2, 5]
+    assert _safe_citation({"file_id": "file-b", "quote": "q", "anchor": 3})["anchors"] == [3]
     assert _safe_citation({"file_id": "file-b", "quote": "q"})["anchors"] == []
+
+    # Scores outside 0..1 are invalid relevance and null out. ogx_client
+    # normalizes BM25 scores, so this guards against a future producer
+    # leaking raw scores through to the badge.
+    assert _safe_citation({"file_id": "file-b", "quote": "q", "score": 3.6})["score"] is None
+    assert _safe_citation({"file_id": "file-b", "quote": "q", "score": 0.5})["score"] == 0.5
 
 
 def test_citation_schema_defaults_anchor_to_none():

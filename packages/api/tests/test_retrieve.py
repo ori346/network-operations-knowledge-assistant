@@ -14,7 +14,7 @@ SEARCH_BODY = {
         {
             "file_id": "file-1",
             "filename": "runbook-bgp-flap.md",
-            "score": 0.87,
+            "score": 4.0,
             "content": [{"type": "text", "text": "Dampen the flapping peer for 30 minutes."}],
         }
     ]
@@ -32,7 +32,7 @@ def test_retrieve_returns_normalized_chunks(client):
         {
             "content": "Dampen the flapping peer for 30 minutes.",
             "document_name": "runbook-bgp-flap.md",
-            "score": 0.87,
+            "score": 0.8,
         }
     ]
 
@@ -116,6 +116,6 @@ def test_guarded_retrieve_reviews_the_snippet_and_its_document_name(client):
     response = client.post("/api/retrieve", json={"query": "bgp flap"})
 
     assert response.status_code == 200
-    assert response.json()["chunks"][0]["score"] == 0.87
+    assert response.json()["chunks"][0]["score"] == 0.8
     output_review = json.loads(checks.calls.last.request.content)["messages"][0]["content"]
     assert output_review == "Dampen the flapping peer for 30 minutes.\nrunbook-bgp-flap.md"
