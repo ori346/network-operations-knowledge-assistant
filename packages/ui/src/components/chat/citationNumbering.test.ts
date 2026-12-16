@@ -41,7 +41,7 @@ describe("reindexCitationAnchors", () => {
   })
 
   it("daggers an anchor its marker-stamped file has no citation for", () => {
-    // APPENG-7268/7272: file-a got anchor [1] but produced no citation card;
+    // file-a got anchor [1] but produced no citation card;
     // file-b is anchor [2] and is the only card. [1] must not shift onto
     // file-b's card, and must not render identical to a live reference
     // either — it keeps its number with a dagger.
@@ -58,7 +58,7 @@ describe("reindexCitationAnchors", () => {
   })
 
   it("daggers anchored markers when only orphan citations survive", () => {
-    // APPENG-7272: file-a and file-b were stamped with anchors [1] and [2]
+    // file-a and file-b were stamped with anchors [1] and [2]
     // but produced no annotation; the only surviving citation is an orphan
     // whose anchor is null. Anchor mode is keyed off anchor-field presence,
     // so the markers must not re-bind positionally onto the orphan's card,

@@ -1,6 +1,6 @@
 """Log eval results to the RHOAI platform MLflow (write side of the seam).
 
-The in-cluster eval job (chart/templates/eval-job.yaml, APPENG-7099) runs
+The in-cluster eval job (chart/templates/eval-job.yaml) runs
 the lm-eval, RAGAS and judge legs against in-cluster endpoints, then feeds
 their local result JSONs to this CLI so the gating metrics land as one
 finished MLflow run — the input the promotion gate's experiment mode

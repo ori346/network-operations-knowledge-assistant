@@ -2,9 +2,9 @@
 
 The script's cluster calls (oc, helm) are stubbed on PATH: the point is
 the script's own control flow — the upgrade-failure path must name the
-possibly-running eval Job before exiting nonzero (APPENG-7119) instead
+possibly-running eval Job before exiting nonzero instead
 of dying silently under set -e while the Job runs on unwaited, and the
-credential-delivery path (APPENG-7180) must keep tokens out of every
+credential-delivery path must keep tokens out of every
 helm command line while shipping them as Kubernetes Secrets.
 """
 
@@ -187,7 +187,7 @@ def test_upgrade_failure_still_restores_credentials(tmp_path):
 
 
 def test_credentials_travel_as_secrets_never_helm_args(tmp_path):
-    # APPENG-7180 secrets hygiene: HF_TOKEN / EVAL_JUDGE_API_KEY must
+    # Secrets hygiene: HF_TOKEN / EVAL_JUDGE_API_KEY must
     # reach the cluster as Kubernetes Secrets applied over stdin — never
     # through a helm --set/--set-literal flag (leaks into ps aux, shell
     # logs and Helm release metadata) and never on an oc command line

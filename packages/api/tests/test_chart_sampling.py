@@ -1,6 +1,6 @@
 """The vLLM serving args pin greedy decoding.
 
-APPENG-7269: openai/gpt-oss-20b ships a generation_config.json without
+openai/gpt-oss-20b ships a generation_config.json without
 sampling keys, so vLLM (--generation-config auto, the default) samples at
 temperature=1.0/top_p=1.0. At that temperature the fine-tuned model
 intermittently emits its base-model refusal ("I'm sorry, I can't help

@@ -124,7 +124,7 @@ def test_extract_citations_merges_scores_and_quotes_from_file_search_results():
 
 
 def test_extract_citations_normalizes_bm25_scores_to_relevance():
-    # APPENG-7317: OGX file_search scores are unbounded BM25 (observed
+    # OGX file_search scores are unbounded BM25 (observed
     # 1.9-4.0 on live queries), not 0..1 similarities. 1-exp(-score)
     # squashes them into the 0..1 relevance scale the UI badge and
     # _safe_citation assume, reading the live range as a confidence level;
@@ -586,7 +586,7 @@ def test_citation_schema_carries_relevance_score():
 
 
 def test_extract_citations_marker_files_keep_their_own_anchor():
-    # Regression (APPENG-7268): file-a got anchor [1] in the answer text but
+    # Regression: file-a got anchor [1] in the answer text but
     # has no file_citation annotation; file-b is anchor [2] and annotated.
     # Every [n] binds to its own document's card — file-a gets a card
     # carrying anchor 1, file-b carries anchor 2 — so no anchor shifts onto

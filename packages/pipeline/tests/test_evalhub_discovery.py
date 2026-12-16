@@ -14,7 +14,7 @@ from noka_cli.evalhub_discovery import (
 )
 
 ROOT = Path(__file__).resolve().parents[3]
-URL = "https://noka-evalhub-noka-ofridman.apps.example.test"
+URL = "https://noka-evalhub-noka-dev.apps.example.test"
 IMAGE = "quay.io/example/noka-evals@sha256:" + "a" * 64
 
 
@@ -25,7 +25,7 @@ def _cluster() -> Mock:
 def test_create_mode_resolves_the_gate_from_the_cluster(tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "NAMESPACE=noka-ofridman\nSERVING_DEVICE=gpu\nRUN_FINETUNE_PIPELINE=true\n"
+        "NAMESPACE=noka-dev\nSERVING_DEVICE=gpu\nRUN_FINETUNE_PIPELINE=true\n"
         "TEACHER_API_URL=https://teacher.example.test/v1\n"
         "EVAL_HUB_CREATE=true\nPIPELINE_GATE_MODE=report\n",
         encoding="utf-8",
@@ -87,17 +87,17 @@ def test_ensure_evalhub_url_applies_the_manifest_and_reads_the_route():
         {"spec": {"host": URL.removeprefix("https://")}},  # route
     ]
     gate = {"url": "", "providerId": ""}
-    ensure_evalhub_url(cluster, gate, "noka-ofridman")
+    ensure_evalhub_url(cluster, gate, "noka-dev")
     assert gate["url"] == URL
     applied = cluster.apply.call_args.args[0]
-    assert applied == _evalhub_manifest("noka-ofridman")
+    assert applied == _evalhub_manifest("noka-dev")
     assert applied["metadata"]["name"] == EVALHUB_NAME
 
 
 def test_ensure_evalhub_url_is_idempotent_when_already_resolved():
     cluster = _cluster()
     gate = {"url": URL, "providerId": "provider-id"}
-    ensure_evalhub_url(cluster, gate, "noka-ofridman")
+    ensure_evalhub_url(cluster, gate, "noka-dev")
     cluster.apply.assert_not_called()
 
 
@@ -115,7 +115,7 @@ def test_register_provider_upserts_by_name():
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(httpx, "Client", lambda **kwargs: client)
-        provider_id = _register_provider(cluster, URL, IMAGE, "noka-ofridman")
+        provider_id = _register_provider(cluster, URL, IMAGE, "noka-dev")
     assert provider_id == "existing-id"
     client.get.assert_called_once_with("/api/v1/evaluations/providers", params={"scope": "tenant"})
     client.put.assert_called_once_with(
@@ -126,13 +126,13 @@ def test_register_provider_upserts_by_name():
 
 def test_register_provider_requires_a_digest_pinned_image():
     with pytest.raises(UpError, match="digest-pinned"):
-        _register_provider(_cluster(), URL, "quay.io/example/noka-evals:0.1.0", "noka-ofridman")
+        _register_provider(_cluster(), URL, "quay.io/example/noka-evals:0.1.0", "noka-dev")
 
 
 def test_register_evalhub_provider_skips_an_existing_registration():
     cluster = _cluster()
     gate = {"url": URL, "providerId": "provider-id"}
-    register_evalhub_provider(cluster, gate, IMAGE, "noka-ofridman")
+    register_evalhub_provider(cluster, gate, IMAGE, "noka-dev")
     cluster.oc.assert_not_called()
 
 
@@ -153,9 +153,9 @@ def test_register_provider_sends_the_tenant_header():
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(httpx, "Client", fake_client)
-        provider_id = _register_provider(cluster, URL, IMAGE, "noka-ofridman")
+        provider_id = _register_provider(cluster, URL, IMAGE, "noka-dev")
     assert provider_id == "new-id"
-    assert captured["headers"]["X-Tenant"] == "noka-ofridman"
+    assert captured["headers"]["X-Tenant"] == "noka-dev"
     assert captured["base_url"] == URL
     assert captured["verify"] is True
     client.post.assert_called_once_with(
@@ -181,7 +181,7 @@ def test_register_provider_verifies_with_the_supplied_ca(tmp_path):
     ca_file = tmp_path / "ca.crt"
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(httpx, "Client", fake_client)
-        provider_id = _register_provider(cluster, URL, IMAGE, "noka-ofridman", ca_file=ca_file)
+        provider_id = _register_provider(cluster, URL, IMAGE, "noka-dev", ca_file=ca_file)
     assert provider_id == "new-id"
     assert captured["verify"] == str(ca_file)
 
@@ -204,5 +204,5 @@ def test_register_provider_fails_fast_on_a_client_error():
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(httpx, "Client", lambda **kwargs: client)
         with pytest.raises(UpError, match="HTTP 404"):
-            _register_provider(cluster, URL, IMAGE, "noka-ofridman")
+            _register_provider(cluster, URL, IMAGE, "noka-dev")
     client.post.assert_not_called()

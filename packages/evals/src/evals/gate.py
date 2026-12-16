@@ -13,7 +13,7 @@ MLFLOW_WORKSPACE — the latest one, or the one tagged ``--run-name`` (the
 in-cluster eval job passes the runId it just logged, so a concurrent run
 in the experiment is never scored) — see ``common.mlflow``.
 
-The judge leg (APPENG-7122) adds two hard thresholds beside the 0.70
+The judge leg adds two hard thresholds beside the 0.70
 composite: judge correctness >= 0.75 and refusal >= 0.90. In file mode
 ``--judge`` is optional (a judge-less invocation keeps the old composite
 gate for local use); in MLflow mode judge metrics are required — a run

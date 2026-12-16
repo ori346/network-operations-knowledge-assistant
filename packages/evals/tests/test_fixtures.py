@@ -24,7 +24,7 @@ EXPECTED_CONTRAST = 30
 KNOWN_RUNBOOK_PREFIXES = ("RB-ALM-", "RB-IP-TRAN-", "RB-RAN-", "RB-CORE-", "RB-ESC-")
 
 # Multi-incident rows must pair runbooks that genuinely cross-reference each
-# other in the corpus (APPENG-7321) — one pair per row, both directions
+# other in the corpus — one pair per row, both directions
 # verified against the runbook text.
 CROSS_REFERENCED_PAIRS = {
     frozenset(("RB-CORE-001", "RB-IP-TRAN-002")),

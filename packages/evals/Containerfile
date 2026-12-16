@@ -1,4 +1,4 @@
-# In-cluster eval job image (APPENG-7099): the lm-eval + RAGAS legs with
+# In-cluster eval job image: the lm-eval + RAGAS legs with
 # the heavy runner dependencies baked in, so they run inside the cluster
 # against in-cluster endpoints (no CI port-forward). The chart's eval Job
 # (chart/templates/eval-job.yaml) supplies the command: eval legs, MLflow

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Replay a fixed bank of on-topic NOC questions against the chat endpoint.
 
-APPENG-7269 diagnostic harness. Measures how often the served model
+Diagnostic harness. Measures how often the served model
 self-refuses a legitimate, on-topic question ("I'm sorry, I can't help
 with that.") versus answering it. Every request opens a fresh session
 (no session_id is sent), matching the intermittent fresh-session
-reproduction in the ticket.
+failure mode.
 
 Classification per reply:
   answered         — any other non-empty reply
@@ -47,8 +47,8 @@ from dataclasses import dataclass, field
 
 import httpx
 
-# Fixed on-topic bank: one entry per served NOC domain, including the exact
-# question from the APPENG-7269 evidence session.
+# Fixed on-topic bank: one entry per served NOC domain, including a
+# question the served model actually self-refused in testing.
 DEFAULT_BANK = [
     "A BGP session on a peering router keeps flapping. How do I triage it?",
     "Our 5G AMF is rejecting registration requests with cause 62. What should I check first?",

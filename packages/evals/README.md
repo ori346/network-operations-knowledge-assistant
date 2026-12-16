@@ -10,10 +10,10 @@ feed one promotion gate:
 2. **RAG quality** — RAGAS (faithfulness, answer_relevancy,
    context_precision, context_recall) over 53 hand-written NOC questions
    in `fixtures/noc_questions.jsonl` (45 grounded in the corpus runbooks —
-   3 of them multi-incident rows spanning a cross-referenced runbook pair
-   (APPENG-7321) — 8 deliberately unanswerable to probe hallucination).
-3. **LLM-as-judge** (APPENG-7122) — grades the BFF's answers to the same
-   NOC questions in two legs (APPENG-7318): **coverage** — every
+   3 of them multi-incident rows spanning a cross-referenced runbook pair —
+   8 deliberately unanswerable to probe hallucination).
+3. **LLM-as-judge** — grades the BFF's answers to the same
+   NOC questions in two legs: **coverage** — every
    `must_mention` fact must be present, graded with MLflow's **Correctness**
    scorer via `expected_facts` — and **groundedness** — every claim in the
    answer must be supported by the BFF's per-document citation quotes or
@@ -50,7 +50,7 @@ verdict. The nightly workflow triggers it via `make evals-in-cluster`; the
 scores are read from MLflow (or the EvalHub UI backed by it), not from CI
 artifacts.
 
-## What remains here, and why (APPENG-7103)
+## What remains here, and why
 
 The CI-runner eval harness is retired. What was deleted and what stayed:
 
@@ -58,7 +58,7 @@ The CI-runner eval harness is retired. What was deleted and what stayed:
 | --- | --- |
 | `run_lm_eval.sh`, `tasks/` | the MCQ leg — lm-eval custom task YAMLs are first-class, no platform job type covers them |
 | `ragas_runner.py`, `pairs.py`, `fixtures.py`, `fixtures/` | the RAGAS leg — pair generation from the BFF is a thin, question-fixture-driven step; running it inside the Job keeps the leg self-contained |
-| `judge.py` | the judge leg (APPENG-7122) — BFF chats graded by the judge model, output fed to `evals-mlflow-log --judge` |
+| `judge.py` | the judge leg — BFF chats graded by the judge model, output fed to `evals-mlflow-log --judge` |
 | `composite.py`, `gate.py` | the gate math and verdict — one definition shared by the Job's self-gate and any external gate read |
 | `mlflow_log.py` | the MLflow write seam — the run the Job logs is the same one `evals-gate --experiment` (and anything else) consumes; the client itself lives in `packages/common` (`common.mlflow`) |
 | `Containerfile` | bakes the above plus the heavy runners into the `noka-evals` image the Job runs |
@@ -68,9 +68,9 @@ Deleted with the runner harness (`scripts/ci/run-nightly-evals.sh`,
 MCQ leg, the base/tuned/tuned+RAG comparison report (`evals-compare`), and
 the runner-side `PROMOTE_CHECKPOINT_DIR` wiring. The base-vs-tuned delta
 needs a separate base endpoint to be meaningful and moves into the
-fine-tuning pipeline (APPENG-7105), where both endpoints are pipeline
+fine-tuning pipeline, where both endpoints are pipeline
 steps; checkpoint promotion after a gate pass is the same pipeline's
-promotion step (GAP-14).
+promotion step.
 
 ## Running
 
@@ -249,7 +249,7 @@ Job's MLflow run with `evals-gate --experiment noka-evals --run-name
 evals-<runId>` run where MLflow is reachable (in-cluster, or with
 `MLFLOW_TRACKING_TOKEN` / `MLFLOW_CA_FILE` outside it). Wiring this
 promotion into the fine-tuning pipeline — gate-gated registry promotion
-as a pipeline step — is APPENG-7105 (GAP-14). S4 env and registration
+as a pipeline step — is future work; S4 env and registration
 knobs are documented in the bootstrap package.
 
 ## Tests

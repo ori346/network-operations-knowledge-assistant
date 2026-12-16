@@ -152,7 +152,7 @@ def grade_answer(
     claim in the answer must be grounded in the retrieved material or the
     fixture's ground truth. Grading against the full ground-truth prose is
     gone: it failed terse answers that omit explanatory clauses while every
-    required fact was present (APPENG-7318).
+    required fact was present.
     """
     request = {"inputs": {"request": fixture["question"]}, "outputs": answer}
     strict = metric in {"correctness", "contrast"} and not flexible_correctness

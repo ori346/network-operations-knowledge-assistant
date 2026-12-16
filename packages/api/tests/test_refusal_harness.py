@@ -1,4 +1,4 @@
-"""APPENG-7270: the refusal harness must classify the self-refusal
+"""The refusal harness must classify the self-refusal
 phrasings the served model can plausibly emit, without flagging
 legitimate apology-openers. Loads the harness script by path so the
 standalone script stays out of the API package.
@@ -20,8 +20,8 @@ harness = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = harness
 _spec.loader.exec_module(harness)
 
-# Phrasings verified as misses by the PR #112 evidence session, plus the
-# observed ticket signature — all must classify as self_refusal.
+# Phrasings the served model emitted as self-refusals in live testing,
+# plus the canonical refusal sentence — all must classify as self_refusal.
 SELF_REFUSALS = [
     "I'm sorry, I can't help with that.",
     "I'm sorry, I'm unable to help with that.",

@@ -274,8 +274,8 @@ def _unmask_tool_call_spans(encoded: dict, tokenizer) -> None:
     instructlab's unmask_sample wraps only assistant ``content`` (and
     reasoning) fields; a tool-call turn carries ``content: null`` and its
     rendered harmony span stays fully masked — the model would get zero
-    gradient on emitting the call (APPENG-7279: the fine-tune must learn
-    the serving shape, including the call). Unmask every
+    gradient on emitting the call, which the fine-tune must learn as part
+    of the serving shape. Unmask every
     ``<|start|>assistant to=…<|call|>`` span; the final answer and the
     input turns are untouched.
     """

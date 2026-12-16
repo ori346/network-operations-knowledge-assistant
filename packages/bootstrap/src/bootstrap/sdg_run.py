@@ -66,13 +66,12 @@ FLOW_NAMES = (
     "knowledge_infusion/enhanced_multi_summary_qa/key_facts",
     "knowledge_infusion/enhanced_multi_summary_qa/doc_direct_qa",
 )
-# The QA flow's rows become serving-shaped tool conversations: the
-# attempt-30 fine-tune was trained only on single-turn user/assistant
-# pairs and loses its harmony channel discipline on the tool turns the
-# live RAG chat serves — analysis text leaked into 65/110 collected
-# answers (APPENG-7279). Training on the exact serving shape (system
-# prompt + user question + file_search call + result + grounded answer)
-# is the root-cause fix.
+# The QA flow's rows become serving-shaped tool conversations: a
+# fine-tune trained only on single-turn user/assistant pairs loses its
+# harmony channel discipline on the tool turns the live RAG chat serves
+# — analysis text leaks into the visible answer. Training on the exact
+# serving shape (system prompt + user question + file_search call +
+# result + grounded answer) is the root-cause fix.
 TOOL_CONVERSATION_FLOWS = ("knowledge_infusion/enhanced_multi_summary_qa/doc_direct_qa",)
 # The extended example classes (bootstrap.sdg_extended): multi-incident
 # pairs, not-covered refusals, distractor negatives (sibling runbook in

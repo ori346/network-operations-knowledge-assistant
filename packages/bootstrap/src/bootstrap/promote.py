@@ -15,7 +15,7 @@ GGUF path resolves its served model through MLflow.)
         --base-model openai/gpt-oss-20b \
         --checkpoint-name osft-$(date -u +%Y%m%d-%H%M%S)
 
-The fine-tuning pipeline (APPENG-7105) promotes from the TrainJob's raw
+The fine-tuning pipeline promotes from the TrainJob's raw
 S4 prefix instead of a local directory — the gate report arrives as a
 pipeline artifact:
 

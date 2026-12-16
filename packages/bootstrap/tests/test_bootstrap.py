@@ -30,7 +30,7 @@ def make_settings(tmp_path: Path) -> S4Settings:
 
 
 def test_default_artifacts_only_fetches_what_in_cluster_consumes():
-    """APPENG-7096: fetch-artifacts must not download dead copies. Every
+    """fetch-artifacts must not download dead copies. Every
     DEFAULT_ARTIFACTS entry needs an in-cluster consumer — sdg_output.jsonl
     (GPU-path TrainJob reads it straight from S4) and the eval questions
     (CI reads the fixtures shipped in packages/evals) once landed on the
