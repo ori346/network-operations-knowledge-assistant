@@ -119,11 +119,14 @@ bff:
   # intermittently degraded RAG eval requests (2026-12-10).
   maxFileSearchCalls: "1"
   # -- OpenAI Responses `reasoning.effort` forwarded to OGX ("low"/"medium"/
-  # "high"; "" omits the field and keeps the model default). "low" stops the
-  # tuned gpt-oss spending its whole output budget on thinking when the
-  # file_search agent loop feeds tool results back (APPENG-7279). It does
-  # not hide the analysis-channel leak itself — that is a vLLM 0.34.0 bug.
+  # "high"; "" omits the field and keeps the model default). The tuned model
+  # defaults to HIGH effort and can burn the output budget on thinking;
+  # "medium" bounds reasoning while keeping answers complete. Clear to ""
+  # if the vLLM analysis-text leak into output_text recurs.
   ogxReasoningEffort: ""
+  # -- OpenAI Responses `text.verbosity` forwarded to OGX ("low"/"medium"/
+  # "high"; "" omits the field and keeps the model default).
+  ogxVerbosity: ""
   # -- Optional sampling temperature forwarded to OGX /v1/responses ("" omits the field).
   ogxTemperature: ""
   # -- Completion cap for promoted checkpoints, leaving room for RAG input.

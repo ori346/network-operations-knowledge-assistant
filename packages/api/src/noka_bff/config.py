@@ -42,11 +42,16 @@ class Settings(BaseSettings):
     # override lower via OGX_MAX_OUTPUT_TOKENS.
     ogx_max_output_tokens: int = 32768
     # OpenAI Responses `reasoning.effort` forwarded to OGX ("low"/"medium"/
-    # "high"; empty omits the field). The tuned gpt-oss defaults to high and
-    # can burn the whole output budget on thinking when the file_search agent
-    # loop feeds tool results back (vLLM 0.34.0 harmony mis-parse,
-    # APPENG-7279); "low" eliminates the token-burn loop.
+    # "high"; empty omits the field). The tuned model defaults to HIGH
+    # effort and can burn the output budget on thinking; "medium" bounds
+    # reasoning while keeping answers complete. Clear to "" if the vLLM
+    # analysis-text leak into output_text recurs.
     ogx_reasoning_effort: str = ""
+    # OpenAI Responses `text.verbosity` forwarded to OGX ("low"/"medium"/
+    # "high"; empty omits the field and keeps the model default). "high"
+    # makes the tuned gpt-oss write fuller answers without touching the
+    # output-token cap.
+    ogx_verbosity: str = ""
     # Optional sampling temperature forwarded to OGX /v1/responses (None omits the field
     # so the serving engine's own default applies).
     ogx_temperature: float | None = None
