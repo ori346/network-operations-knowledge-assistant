@@ -68,7 +68,7 @@ async def test_chat_disconnect_closes_the_guarded_upstream(monkeypatch, asgi_ver
     ping_sent = asyncio.Event()
     upstream_closed = asyncio.Event()
 
-    async def upstream(messages):
+    async def upstream(messages, *, include_eval_evidence=False, disable_tools=False):
         try:
             yield {"type": "delta", "text": "draft"}
             await asyncio.Future()

@@ -9,6 +9,7 @@ from contextlib import aclosing
 
 from anyio import CancelScope
 
+from noka_bff.config import FALLBACK_MODE_TOOLS_DISABLED
 from noka_bff.services.guardrails_client import GuardrailsUnavailableError
 from noka_bff.services.ogx_client import (
     EVENT_RETRIEVED_CONTEXTS,
@@ -84,6 +85,19 @@ NOT_DOCUMENTED_REPLY = (
 )
 CITATION_TEXT_FIELDS = ("filename", "quote")
 REDACTED = "[REDACTED]"
+# Passages retrieved for the tools-disabled retry: generous enough to cover
+# a multi-incident answer, small enough to keep the injected prompt bounded.
+DEGRADED_SEARCH_TOP_K = 5
+# Grounding clause appended to the system message on the degraded retry:
+# the model must answer from the injected passages (citing each by its
+# file_id marker) instead of re-entering the tool loop.
+DEGRADED_GROUNDING = (
+    "Passages retrieved from the NOC runbooks for the user's question:\n\n"
+    "{passages}\n\n"
+    "Answer the user's question now using only these passages. Cite each "
+    "passage you use by writing its <|file_id|> marker, and do not call any "
+    "tools."
+)
 
 # Keep output matching aligned with chart/files/guardrails/actions.py.
 SENSITIVE_DATA_PATTERNS = {
@@ -117,6 +131,10 @@ def build_deps(checks: dict[str, bool]) -> dict:
 
 class ChatService:
     """Streams chat events for one request, managing history and degradation."""
+
+    # Process-wide trigger count of the degraded retry — the log line carries
+    # it so the mitigation's firing rate is measurable from oc logs.
+    degraded_retries_fired = 0
 
     def __init__(self, settings, sessions, ogx, guardrails, owner: str) -> None:
         self._settings = settings
@@ -315,6 +333,21 @@ class ChatService:
             logger.info("Retrying failed OGX generation before publishing any reply")
             return await self._collect_output(messages, eval_request_id)
         if not answer.strip():
+            return await self._empty_completion_retry(messages, eval_request_id)
+        return answer, citations, contexts
+
+    async def _empty_completion_retry(
+        self, messages: list[dict], eval_request_id: str | None
+    ) -> tuple[str, list[dict], list[str] | None]:
+        """Second attempt after a refusal-shaped completion.
+
+        Retrying the identical request is pointless against the deterministic
+        mode (tool-budget exhaustion rambling to the output cap — 4/4 empty
+        on the reproducing fixture): when the fallback knob arms a mode, the
+        retry carries knobs that break the loop instead. "" keeps the
+        historical identical retry."""
+        mode = getattr(self._settings, "empty_completion_fallback", "")
+        if mode != FALLBACK_MODE_TOOLS_DISABLED:
             # Warning level: nothing configures the app logger, so INFO
             # records never reach oc logs (uvicorn's log_level only
             # configures uvicorn's own loggers). Worst case doubles the
@@ -325,19 +358,58 @@ class ChatService:
                 "OGX completed without a visible answer on the first attempt; retrying once"
             )
             return await self._collect_output(messages, eval_request_id)
+        return await self._tools_disabled_retry(messages, eval_request_id)
+
+    async def _tools_disabled_retry(
+        self, messages: list[dict], eval_request_id: str | None
+    ) -> tuple[str, list[dict], list[str] | None]:
+        """Degraded second chance: answer from retrieved context, no tools.
+
+        The tool-exhaustion loop cannot re-trigger when the file_search tool
+        is absent from the request: retrieve the passages ourselves, inject
+        them into the prompt (with their file_id markers so the model can
+        cite them), and ask for the final answer. A retrieval outage disarms
+        the fallback — the identical retry is the best remaining second
+        chance."""
+        query = next(
+            (message["content"] for message in reversed(messages) if message["role"] == ROLE_USER),
+            "",
+        )
+        try:
+            passages = await self._ogx.search_passages(query=query, top_k=DEGRADED_SEARCH_TOP_K)
+        except OgxUnavailableError:
+            logger.warning(
+                "empty-completion fallback disarmed: retrieval unavailable; retrying identically"
+            )
+            return await self._collect_output(messages, eval_request_id)
+        ChatService.degraded_retries_fired += 1
+        logger.warning(
+            "OGX completed without a visible answer; degraded retry #%d "
+            "(mode=tools_disabled, passages=%d, request=%s)",
+            ChatService.degraded_retries_fired,
+            len(passages),
+            eval_request_id,
+        )
+        grounded = _with_degraded_grounding(messages, passages)
+        answer, citations, contexts = await self._collect_output(
+            grounded, eval_request_id, disable_tools=True
+        )
+        citations = _passage_enriched_citations(citations, passages)
+        if eval_request_id and not contexts:
+            # The degraded completion carries no file_search telemetry; the
+            # injected passages are the retrieval evidence.
+            contexts = [passage["text"] for passage in passages]
         return answer, citations, contexts
 
     async def _collect_output(
-        self, messages: list[dict], eval_request_id: str | None
+        self, messages: list[dict], eval_request_id: str | None, *, disable_tools: bool = False
     ) -> tuple[str, list[dict], list[str] | None]:
         fragments: list[str] = []
         citations: list[dict] = []
         contexts: list[str] | None = None
         output_bytes = 0
-        stream = (
-            self._ogx.stream_chat(messages, include_eval_evidence=True)
-            if eval_request_id
-            else self._ogx.stream_chat(messages)
+        stream = self._ogx.stream_chat(
+            messages, include_eval_evidence=bool(eval_request_id), disable_tools=disable_tools
         )
         async with aclosing(stream):
             try:
@@ -488,6 +560,41 @@ def _citation_text(citations: list[dict]) -> list[str]:
         for field in CITATION_TEXT_FIELDS
         if citation[field]
     ]
+
+
+def _with_degraded_grounding(messages: list[dict], passages: list[dict]) -> list[dict]:
+    """Append the retrieved-passages grounding clause to the system message.
+
+    Mirrors the follow-up grounding build in ogx_client: the clause rides the
+    first system message (creating one when absent) instead of a new turn,
+    so the request shape stays what OGX already accepts."""
+    blocks = [
+        f"<|{passage['file_id']}|> {passage['filename']}\n{passage['text']}" for passage in passages
+    ]
+    clause = DEGRADED_GROUNDING.format(passages="\n\n".join(blocks))
+    if messages and messages[0]["role"] == "system":
+        system = {**messages[0], "content": f"{messages[0]['content']}\n\n{clause}"}
+        return [system, *messages[1:]]
+    return [{"role": "system", "content": clause}, *messages]
+
+
+def _passage_enriched_citations(citations: list[dict], passages: list[dict]) -> list[dict]:
+    """Backfill citation cards from the injected passages.
+
+    With tools disabled the completed response carries no file_search
+    results, so cards the model cited by marker would render without a
+    filename, quote, or score. The injected passages (keyed by file_id)
+    supply them."""
+    passages_by_id = {passage["file_id"]: passage for passage in passages}
+    for citation in citations:
+        passage = passages_by_id.get(citation["file_id"])
+        if passage is None:
+            continue
+        citation["filename"] = citation["filename"] or passage["filename"]
+        citation["quote"] = citation["quote"] or passage["text"]
+        if citation["score"] is None:
+            citation["score"] = passage["score"]
+    return citations
 
 
 def _safe_citations(raw_citations: list[dict], offset: int) -> list[dict]:

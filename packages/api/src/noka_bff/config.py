@@ -21,6 +21,11 @@ DEFAULT_GUARDRAILS_CONFIG_ID = "noka"
 # guardrails_client). The chart overrides it from serving.modelId; the
 # guardrails config names the same default (pinned by test_guardrails_config).
 DEFAULT_GUARDRAILS_CHECK_MODEL = "gpt-oss-20b"
+# Degraded retry for empty completions: retry with the file_search tools
+# omitted and the top retrieved passages injected into the prompt, so the
+# model can only answer from context. "" keeps the identical-request retry.
+FALLBACK_MODE_TOOLS_DISABLED = "tools_disabled"
+EMPTY_COMPLETION_FALLBACK_MODES = ("", FALLBACK_MODE_TOOLS_DISABLED)
 
 
 class Settings(BaseSettings):
@@ -96,6 +101,22 @@ class Settings(BaseSettings):
     def _min_relevance_in_unit_interval(cls, value: object) -> object:
         if value is not None and not 0.0 < value < 1.0:
             raise ValueError("must be a fraction in (0, 1)")
+        return value
+
+    # Degraded second chance for refusal-shaped completions: when a
+    # generation completes without visible answer text (the tuned model can
+    # exhaust its file_search budget, ramble to the output-token cap, and
+    # end with no answer), "tools_disabled" retries once with the tools
+    # omitted and the top retrieved passages injected into the prompt.
+    # "" retries the identical request (pre-fallback behavior) — pointless
+    # against the deterministic mode, kept as the explicit opt-out.
+    empty_completion_fallback: str = ""
+
+    @field_validator("empty_completion_fallback")
+    @classmethod
+    def _known_empty_completion_fallback(cls, value: str) -> str:
+        if value not in EMPTY_COMPLETION_FALLBACK_MODES:
+            raise ValueError(f"must be one of {EMPTY_COMPLETION_FALLBACK_MODES}")
         return value
 
     # How long a name-resolved vector-store id stays cached. A re-seed
