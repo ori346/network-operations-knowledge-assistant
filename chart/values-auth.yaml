@@ -1,13 +1,9 @@
 # OAuth posture overlay for authenticated deployments behind a shared
-# OpenShift route. Mapped to AUTH_ENABLED=true by the Makefile (layered the
-# same way values-gpu.yaml is mapped to SERVING_DEVICE=gpu):
-#
-#   make deploy AUTH_ENABLED=true
-#   or AUTH_ENABLED=true in .env — applies to every `make deploy` and
-#   `make up` from this checkout.
-#
-# `make up` (noka_cli) enables this posture by default and resolves the
-# route host itself; AUTH_ENABLED=false is the single opt-out.
+# OpenShift route. `make up` / `make deploy` (noka_cli) enables this
+# posture by default — AUTH_ENABLED=false in .env is the single opt-out —
+# and resolves the route host from the cluster before rendering. This file
+# documents the resulting values and is the overlay to pass to a manual
+# `helm` deploy of the same posture (-f chart/values-auth.yaml).
 #
 # Cluster-scoped prerequisites (NOT created by this chart; see `auth:` in
 # values.yaml): an OAuthClient named `auth.clientId` with grantMethod auto
@@ -20,10 +16,14 @@ auth:
   clientId: noka
 
 # The route host for this deployment — the login redirect URL and the cookie
-# domain derive from it. Change it to the route you actually deploy.
+# domain derive from it. Empty is the default: `make up` resolves it from the
+# cluster (an existing ui route's host, else the host the router assigns) and
+# verifies the OAuthClient redirect URI against it. A helm render outside
+# `make up` must set it explicitly — the chart fails fast when it is empty
+# because the redirect URL cannot be guessed.
 ui:
   route:
-    host: ui-noka-ofridman.apps.ai-dev02.kni.syseng.devcluster.openshift.com
+    host: ""
 
 # No promoted checkpoint is pinned on this deployment; keep the chatbot
 # serving the base model instead of rendering zero replicas. Deploys that

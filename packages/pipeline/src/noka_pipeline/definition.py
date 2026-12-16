@@ -137,7 +137,7 @@ class PipelineConfig:
     teacher_token_budget: int = 0
     compact_teacher: bool = False
     # Write the QA flow's rows as serving-shaped tool conversations
-    # (APPENG-7279 root-cause fix; SDG_TOOL_CONVERSATIONS env on the job).
+    # (SDG_TOOL_CONVERSATIONS env on the job).
     tool_conversations: bool = True
     compact_teacher_options: dict[str, str] = dataclasses.field(default_factory=dict)
     ragas_judge_url: str = ""

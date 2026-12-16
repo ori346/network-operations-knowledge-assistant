@@ -215,7 +215,7 @@ def test_metric_subset_fails_loudly_outside_the_supported_names(values, metrics)
 
 
 def test_checked_in_manifest_matches_a_fresh_compile(values, tmp_path: Path):
-    """CI drift guard (APPENG-7150): the checked-in manifest is a build
+    """CI drift guard: the checked-in manifest is a build
     artifact of chart/values.yaml, so editing a promoted knob (timeouts,
     judge identity, pipelineName) without `make pipelines-compile`
     must fail here instead of deploying stale config. The compile is
@@ -595,7 +595,7 @@ def test_checked_in_manifest_is_namespace_agnostic():
 
 
 def test_checked_in_manifest_matches_chart_values(values, tmp_path: Path):
-    """Compile-and-diff staleness guard (APPENG-7149): the committed
+    """Compile-and-diff staleness guard: the committed
     manifest must be exactly what ``make pipelines-compile`` regenerates
     from the DEFAULT chart values (chart/values.yaml alone — no overlay).
 

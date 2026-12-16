@@ -6,7 +6,7 @@ training pipeline. Only artifacts with an in-cluster consumer belong here:
 the SDG outputs and eval questions are deliberately NOT fetched — the SDG
 and OSFT stages are notebook/GPU-path only and evals run in CI against the
 fixtures shipped inside the evals package, so nothing in-cluster read the
-copies this job used to download (APPENG-7096).
+copies this job used to download.
 
 When MLFLOW_MODEL_NAME is set (chart: serving.cpu.modelRegistry), the
 served GGUF is resolved through the platform MLflow model registry instead

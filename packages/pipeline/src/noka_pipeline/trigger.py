@@ -1,4 +1,4 @@
-"""Trigger a run of the compiled fine-tuning pipeline (APPENG-7105).
+"""Trigger a run of the compiled fine-tuning pipeline.
 
 ``make pipeline-run`` resolves the DSPA api-server Route and an oc token
 and calls this module: it connects to the Data Science Pipelines API

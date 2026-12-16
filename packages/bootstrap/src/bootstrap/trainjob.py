@@ -1,4 +1,4 @@
-"""Launch and wait for the pipeline's per-run OSFT TrainJob (APPENG-7105).
+"""Launch and wait for the pipeline's per-run OSFT TrainJob.
 
 The chart's static TrainJob (templates/osft-trainjob.yaml) cannot be
 updated in place (its spec is immutable — retraining on the chart path

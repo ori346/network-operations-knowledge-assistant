@@ -5,7 +5,7 @@ single composite score; >= 0.70 gates MLflow model-registry promotion. Per-metri
 breakdowns (accuracy, completeness, relevance) are reported but only the
 composite is gating (per the PRD).
 
-The judge leg (APPENG-7122) adds two separate hard thresholds on top:
+The judge leg adds two separate hard thresholds on top:
 judge-graded correctness >= 0.75 and off-topic refusal >= 0.90 must both
 hold for promotion. Refusal is deliberately never averaged into the
 composite — a safety metric in a weighted average can be masked by strong
@@ -41,8 +41,8 @@ def composite_score(
 ) -> dict:
     """Compute the composite score and its breakdown.
 
-    Without ``judge_scores`` the report is exactly the pre-APPENG-7122
-    shape (composite-only gate) — the bootstrap promote/checkpoint-sync
+    Without ``judge_scores`` the report is exactly the composite-only
+    gate shape — the bootstrap promote/checkpoint-sync
     readers and older callers keep working. With it, the report carries a
     ``judge`` block and promotion additionally requires every gating
     judge metric to clear its threshold.

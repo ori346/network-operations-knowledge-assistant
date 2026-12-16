@@ -1,4 +1,4 @@
-"""Tests for the MLflow results writer (in-cluster eval job, APPENG-7099)."""
+"""Tests for the MLflow results writer (in-cluster eval job)."""
 
 import json
 

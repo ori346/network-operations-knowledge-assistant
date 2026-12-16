@@ -72,10 +72,10 @@ class ToolConversationSample:
     Exactly the shape the live chat path serves: a system prompt, the
     user question, an assistant turn carrying one ``file_search`` tool
     call, the tool result turn, and the grounded final assistant answer.
-    The fine-tune is trained on precisely this shape because the
-    attempt-30 checkpoint — trained only on single-turn pairs — loses
+    The fine-tune is trained on precisely this shape because a
+    checkpoint trained only on single-turn pairs loses
     its harmony channel discipline on the untrained tool turns and leaks
-    analysis text into the visible answer (APPENG-7279).
+    analysis text into the visible answer.
     """
 
     messages: list[dict]

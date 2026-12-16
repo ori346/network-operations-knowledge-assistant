@@ -46,7 +46,7 @@ UUID_MARKER_PATTERN = re.compile(
 )
 # The OSFT fine-tune sometimes emits a fabricated citation marker: a
 # random alphanumeric id in <|...|> that matches no retrieved chunk and
-# can never be rendered as a real citation (APPENG-7234). Observed ids
+# can never be rendered as a real citation. Observed ids
 # are 20-23 base62 chars; real <|uuid|> markers always contain hyphens,
 # so pure-alnum ids in this range are safe to strip — plus the space
 # that usually precedes the marker.

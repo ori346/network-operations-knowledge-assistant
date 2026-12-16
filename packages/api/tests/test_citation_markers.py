@@ -1,4 +1,4 @@
-"""Fabricated citation markers (APPENG-7234).
+"""Fabricated citation markers.
 
 The OSFT fine-tune emits ``<|[A-Za-z0-9]{18,32}|>`` citation markers that
 reference nothing. They must never reach clients: stripped on sight,

@@ -121,7 +121,7 @@ def _qa_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
 
 def test_qa_flow_rows_become_serving_shaped_tool_conversations(monkeypatch):
     """The doc_direct_qa flow's rows are written as the exact serving
-    shape (APPENG-7279 root-cause fix): system prompt + question +
+    shape: system prompt + question +
     file_search call + wrapped document + grounded answer — and the
     trainer's loader accepts them."""
     monkeypatch.delenv("TEACHER_MODEL", raising=False)

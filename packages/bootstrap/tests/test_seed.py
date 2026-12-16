@@ -220,7 +220,7 @@ def test_seed_deletes_legacy_whole_document_files(tmp_path):
 
 
 def test_seed_reingests_files_attached_under_an_old_chunking_strategy(tmp_path):
-    """A store seeded before the single-chunk strategy (APPENG-7177)
+    """A store seeded before the single-chunk strategy
     re-seeds green while keeping the server-side re-chunked chunks,
     because the strategy was not part of the skip identity. The chunking
     stamp on the attach attributes now is: those files fail the skip,

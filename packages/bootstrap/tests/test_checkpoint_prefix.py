@@ -1,4 +1,4 @@
-"""Raw-prefix promotion seam tests (GAP-14, APPENG-7105): fetch + S4 copy, no network."""
+"""Raw-prefix promotion seam tests: fetch + S4 copy, no network."""
 
 import pytest
 from bootstrap import checkpoint_sync

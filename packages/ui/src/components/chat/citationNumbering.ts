@@ -16,7 +16,7 @@ const ANCHOR_PATTERN = /\[(\d+)\]/g
  * Suffix distinguishing an inline `[n]` no citation card claims. Without it
  * an unclaimed anchor renders byte-identical to a valid card reference and
  * every reader binds it to the nearest card — silent misattribution
- * (APPENG-7272, e.g. `file-b` card 1 reached via the orphaned anchor `[1]`).
+ * (e.g. `file-b` card 1 reached via the orphaned anchor `[1]`).
  */
 const UNCLAIMED_ANCHOR_MARK = "†"
 

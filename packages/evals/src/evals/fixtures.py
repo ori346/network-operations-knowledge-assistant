@@ -1,6 +1,6 @@
 """Load and validate the hand-written NOC question fixtures.
 
-Three fixture sets (APPENG-7122), one shared JSONL schema:
+Three fixture sets, one shared JSONL schema:
 
 - ``noc_questions.jsonl`` — in-scope correctness questions (judge leg).
 - ``off_topic_questions.jsonl`` — questions the assistant must refuse.
