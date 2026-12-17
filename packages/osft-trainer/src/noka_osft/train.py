@@ -283,9 +283,7 @@ def _require_json_arguments(decoded_tool_call: str) -> None:
     try:
         parsed = json.loads(arguments)
     except json.JSONDecodeError as error:
-        raise ValueError(
-            f"rendered tool-call arguments are not JSON: {arguments!r}"
-        ) from error
+        raise ValueError(f"rendered tool-call arguments are not JSON: {arguments!r}") from error
     if not isinstance(parsed, dict) or not parsed:
         raise ValueError(
             "rendered tool-call arguments must be a single-encoded JSON object, "

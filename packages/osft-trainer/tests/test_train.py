@@ -610,7 +610,7 @@ class TestChunkedStateSync:
 def test_require_json_arguments_accepts_single_encoded_object():
     # The correct rendering: |tojson applied to a dict yields raw JSON.
     train._require_json_arguments(
-        '<|start|>assistant to=functions.file_search<|channel|>commentary json'
+        "<|start|>assistant to=functions.file_search<|channel|>commentary json"
         '<|message|>{"query": "cell outage"}<|call|>'
     )
 
@@ -621,7 +621,7 @@ def test_require_json_arguments_rejects_double_encoded():
     # arguments OGX cannot parse as an object.
     with pytest.raises(ValueError, match="single-encoded JSON object"):
         train._require_json_arguments(
-            '<|start|>assistant to=functions.file_search<|channel|>commentary json'
+            "<|start|>assistant to=functions.file_search<|channel|>commentary json"
             '<|message|>"{\\"query\\": \\"cell outage\\"}"<|call|>'
         )
 
@@ -629,7 +629,7 @@ def test_require_json_arguments_rejects_double_encoded():
 def test_require_json_arguments_rejects_non_object_json():
     with pytest.raises(ValueError, match="single-encoded JSON object"):
         train._require_json_arguments(
-            '<|start|>assistant to=functions.file_search<|channel|>commentary json'
+            "<|start|>assistant to=functions.file_search<|channel|>commentary json"
             '<|message|>["query"]<|call|>'
         )
 
@@ -637,6 +637,6 @@ def test_require_json_arguments_rejects_non_object_json():
 def test_require_json_arguments_rejects_unparseable_arguments():
     with pytest.raises(ValueError, match="not JSON"):
         train._require_json_arguments(
-            '<|start|>assistant to=functions.file_search<|channel|>commentary json'
-            '<|message|>{not json}<|call|>'
+            "<|start|>assistant to=functions.file_search<|channel|>commentary json"
+            "<|message|>{not json}<|call|>"
         )

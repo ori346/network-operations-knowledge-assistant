@@ -252,7 +252,9 @@ def test_tool_conversation_invalid_json_arguments_are_rejected():
 
 def test_write_samples_writes_normalized_tool_arguments(tmp_path):
     output_path = tmp_path / "training.jsonl"
-    write_samples(parse_samples(jsonl(tool_conversation_row('{"query": "x"}')).splitlines()), output_path)
+    write_samples(
+        parse_samples(jsonl(tool_conversation_row('{"query": "x"}')).splitlines()), output_path
+    )
 
     row = json.loads(output_path.read_text())
     assert row["messages"][2]["tool_calls"][0]["function"]["arguments"] == {"query": "x"}
