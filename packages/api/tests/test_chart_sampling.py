@@ -22,6 +22,12 @@ HELM = shutil.which("helm")
 GREEDY_TEMPERATURE = 0
 
 
+def default_generation_config():
+    values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+    args = values["llm-service"]["models"]["gpt-oss-20b"]["args"]
+    return override_generation_config(args)
+
+
 def render(*flags):
     if not HELM or not tuple((CHART / "charts").glob("ogx-ai-*.tgz")):
         pytest.skip("Helm and local chart dependencies are required")
@@ -38,22 +44,27 @@ def render(*flags):
     }
 
 
-def override_temperature(args):
+def override_generation_config(args):
     index = args.index("--override-generation-config")
-    config = json.loads(args[index + 1])
-    return config["temperature"]
+    return json.loads(args[index + 1])
+
+
+def test_chart_default_pins_greedy_decoding_and_mild_repetition_penalty():
+    config = default_generation_config()
+    assert config["temperature"] == GREEDY_TEMPERATURE
+    assert 1.0 < config["repetition_penalty"] <= 1.2
 
 
 def test_base_serving_pins_greedy_decoding():
     resources = render()
     args = resources[("InferenceService", "gpt-oss-20b")]["spec"]["predictor"]["model"]["args"]
-    assert override_temperature(args) == GREEDY_TEMPERATURE
+    assert override_generation_config(args) == default_generation_config()
 
 
 def test_gpu_overlay_serving_pins_greedy_decoding():
     resources = render("-f", str(CHART / "values-gpu.yaml"))
     args = resources[("InferenceService", "gpt-oss-20b")]["spec"]["predictor"]["model"]["args"]
-    assert override_temperature(args) == GREEDY_TEMPERATURE
+    assert override_generation_config(args) == default_generation_config()
 
 
 def test_promoted_predictor_pins_greedy_decoding():
@@ -73,4 +84,4 @@ def test_promoted_predictor_pins_greedy_decoding():
         "containers"
     ]
     (predictor,) = [c for c in containers if c["name"] == "kserve-container"]
-    assert override_temperature(predictor["args"]) == GREEDY_TEMPERATURE
+    assert override_generation_config(predictor["args"]) == default_generation_config()
